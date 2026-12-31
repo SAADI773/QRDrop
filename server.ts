@@ -188,7 +188,7 @@ function addAudit(
   saveStateToDisk();
 }
 
-const DEFAULT_OWNER_EMAIL = 'saadiwrites709@gmail.com';
+const DEFAULT_OWNER_EMAIL = 'saad@gmail.com';
 
 function getConfiguredAdminEmail(): string {
   return (process.env.ADMIN_EMAIL || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
@@ -584,6 +584,20 @@ app.get('/api/auth/check-email', (req: Request, res: Response) => {
 
 app.get('/api/auth/me', requireAuth, (_req, res) => {
   const user = res.locals.authUser as StoredUser;
+  res.json({ user: toPublicUser(user) });
+});
+
+app.patch('/api/auth/profile', requireAuth, (req: Request, res: Response) => {
+  const user = res.locals.authUser as StoredUser;
+  const nextName = sanitizeText(req.body?.name, '', 60);
+  if (!nextName || nextName.length < 2) {
+    res.status(400).json({ error: 'INVALID_NAME' });
+    return;
+  }
+  const prevName = user.name;
+  user.name = nextName;
+  saveStateToDisk();
+  addAudit('auth', 'Updated display name', user.email, `${prevName} -> ${nextName}`);
   res.json({ user: toPublicUser(user) });
 });
 

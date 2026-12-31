@@ -20,6 +20,7 @@ import { MatrixTransferLoader } from './MatrixLoader.tsx';
 interface Props {
   t: Copy;
   lang: Language;
+  isSignedIn: boolean;
   onNavigate: (tab: ActiveTab) => void;
   onReplayBoot: () => void;
   onToggleLang: () => void;
@@ -27,7 +28,7 @@ interface Props {
 
 const EASE_OUT: [number, number, number, number] = [0.16, 1, 0.3, 1];
 
-export function LandingPage({ t, lang, onNavigate, onReplayBoot, onToggleLang }: Props) {
+export function LandingPage({ t, lang, isSignedIn, onNavigate, onReplayBoot, onToggleLang }: Props) {
   const prefersReducedMotion = useReducedMotion();
   const [heroProgress, setHeroProgress] = useState(0);
   const [heroComplete, setHeroComplete] = useState(false);
@@ -154,7 +155,7 @@ export function LandingPage({ t, lang, onNavigate, onReplayBoot, onToggleLang }:
             {t.heroSubheadline}
           </p>
 
-          <div className="flex flex-wrap items-center gap-4 pt-1">
+          <div className="flex flex-wrap items-center gap-3.5 pt-1">
             <button
               type="button"
               onClick={() => onNavigate('send')}
@@ -172,6 +173,16 @@ export function LandingPage({ t, lang, onNavigate, onReplayBoot, onToggleLang }:
               <ScanLine className="h-4 w-4 shrink-0" />
               <span>{t.heroSecondaryCta}</span>
             </button>
+
+            {!isSignedIn && (
+              <button
+                type="button"
+                onClick={() => onNavigate('auth')}
+                className="inline-flex min-h-[50px] items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-semibold text-[#1D4ED8] dark:text-[#60A5FA] transition-colors hover:bg-[#EFF6FF] dark:hover:bg-[#1E3A8A]/25 whitespace-nowrap"
+              >
+                <span>{lang === 'ur' ? 'اکاؤنٹ / سائن ان' : 'Sign in / Register'}</span>
+              </button>
+            )}
           </div>
 
           <p className="pt-2 text-xs text-[#5B6678] dark:text-[#94A3B8] tabular-nums">

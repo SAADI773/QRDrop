@@ -3,17 +3,26 @@ import type { FormEvent } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   BadgeCheck,
+  Check,
+  ChevronDown,
   Eye,
   EyeOff,
+  Languages,
   Loader2,
   LogOut,
   Mail,
+  Moon,
+  Palette,
+  Settings,
   Shield,
+  Sun,
   UserCheck,
   UserPlus,
   X,
 } from 'lucide-react';
-import type { AuthPublicStatus, AuthUser, Language } from '../types.ts';
+import { QrDesignerControls } from './StyledQrCode.tsx';
+import type { QrDesignConfig } from './StyledQrCode.tsx';
+import type { AuthPublicStatus, AuthUser, Language, ThemeMode } from '../types.ts';
 
 type EmailCheckStatus = 'idle' | 'checking' | 'invalid' | 'admin' | 'verified' | 'new';
 
@@ -29,9 +38,15 @@ interface AuthFormProps {
   authStatus: AuthPublicStatus | null;
   authToken: string | null;
   onAuthSuccess: (user: AuthUser, token: string) => void;
+  onUserUpdated?: (user: AuthUser) => void;
   onLogout: () => void;
   onOpenAdmin: () => void;
   onRefreshStatus: () => void;
+  theme?: ThemeMode;
+  onToggleTheme?: () => void;
+  onToggleLang?: () => void;
+  qrDesign?: QrDesignConfig;
+  onChangeQrDesign?: (next: QrDesignConfig) => void;
   onClose?: () => void;
 }
 
@@ -41,9 +56,15 @@ export function AuthModalContent({
   authStatus,
   authToken,
   onAuthSuccess,
+  onUserUpdated,
   onLogout,
   onOpenAdmin,
   onRefreshStatus,
+  theme,
+  onToggleTheme,
+  onToggleLang,
+  qrDesign,
+  onChangeQrDesign,
   onClose,
 }: AuthFormProps) {
   const isUr = lang === 'ur';
@@ -54,6 +75,17 @@ export function AuthModalContent({
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Settings state (signed-in profile)
+  const [editName, setEditName] = useState(user?.name ?? '');
+  const [savingName, setSavingName] = useState(false);
+  const [nameFeedback, setNameFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [showQrSettings, setShowQrSettings] = useState(false);
+
+  useEffect(() => {
+    setEditName(user?.name ?? '');
+    setNameFeedback(null);
+  }, [user?.id, user?.name]);
 
   const [checkResult, setCheckResult] = useState<EmailCheckResult>({
     status: 'idle',
@@ -227,7 +259,55 @@ export function AuthModalContent({
     onClose?.();
   };
 
-  // Signed-in profile card
+  const handleSaveName = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!authToken || !user) return;
+    const trimmed = editName.trim();
+    if (trimmed.length < 2 || trimmed.length > 60) {
+      setNameFeedback({
+        type: 'err',
+        text: isUr
+          ? 'نام 2 سے 60 حروف کے درمیان ہونا چاہیے۔'
+          : 'Name must be between 2 and 60 characters.',
+      });
+      return;
+    }
+
+    setSavingName(true);
+    setNameFeedback(null);
+    try {
+      const res = await fetch('/api/auth/profile', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ name: trimmed }),
+      });
+      const data = (await res.json()) as { user?: AuthUser; error?: string };
+      if (!res.ok || !data.user) {
+        setNameFeedback({
+          type: 'err',
+          text: isUr ? 'نام تبدیل نہیں ہو سکا۔ دوبارہ کوشش کریں۔' : 'Could not update name. Please try again.',
+        });
+        return;
+      }
+      onUserUpdated?.(data.user);
+      setNameFeedback({
+        type: 'ok',
+        text: isUr ? 'نام کامیابی سے محفوظ ہو گیا۔' : 'Display name updated.',
+      });
+    } catch {
+      setNameFeedback({
+        type: 'err',
+        text: isUr ? 'نیٹ ورک خرابی۔ دوبارہ کوشش کریں۔' : 'Network error. Please try again.',
+      });
+    } finally {
+      setSavingName(false);
+    }
+  };
+
+  // Signed-in profile & settings card
   if (user) {
     const roleLabel =
       user.role === 'admin'
@@ -236,8 +316,10 @@ export function AuthModalContent({
           ? isUr ? 'ڈیمو گیسٹ' : 'Demo Guest'
           : isUr ? 'تصدیق شدہ صارف' : 'Verified User';
 
+    const nameUnchanged = editName.trim() === user.name.trim();
+
     return (
-      <div>
+      <div className="space-y-5">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
             <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#1D4ED8]/10 text-[#1D4ED8] dark:bg-[#3B82F6]/20 dark:text-[#93C5FD]">
@@ -272,7 +354,137 @@ export function AuthModalContent({
           )}
         </div>
 
-        <div className="mt-6 flex flex-col gap-2.5">
+        {/* Settings section */}
+        <div className="border-t border-[#EEF0F4] dark:border-[#1E293B] pt-4 space-y-4">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-[#5B6678] dark:text-[#94A3B8]">
+            <Settings className="h-3.5 w-3.5" />
+            <span>{isUr ? 'سیٹنگز' : 'Settings'}</span>
+          </div>
+
+          {/* Change Display Name */}
+          <form onSubmit={handleSaveName} className="space-y-2">
+            <label
+              htmlFor="account-display-name"
+              className="block text-xs font-semibold text-[#334155] dark:text-[#CBD5E1]"
+            >
+              {isUr ? 'صارف کا نام تبدیل کریں' : 'Display name'}
+            </label>
+            <div className="flex items-center gap-2">
+              <input
+                id="account-display-name"
+                type="text"
+                value={editName}
+                onChange={(e) => {
+                  setEditName(e.target.value);
+                  if (nameFeedback) setNameFeedback(null);
+                }}
+                minLength={2}
+                maxLength={60}
+                required
+                placeholder={isUr ? 'اپنا نام درج کریں' : 'Enter your name'}
+                className="min-h-[44px] flex-1 min-w-0 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] px-3.5 text-sm text-[#0F172A] dark:text-[#F1F5F9] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+              />
+              <button
+                type="submit"
+                disabled={savingName || nameUnchanged}
+                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#1D4ED8] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:opacity-45"
+              >
+                {savingName ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                <span>{isUr ? 'محفوظ' : 'Save'}</span>
+              </button>
+            </div>
+            {nameFeedback && (
+              <p
+                role="status"
+                className={`text-xs font-medium ${
+                  nameFeedback.type === 'ok'
+                    ? 'text-[#047857] dark:text-[#6EE7B7]'
+                    : 'text-[#B91C1C] dark:text-[#FCA5A5]'
+                }`}
+              >
+                {nameFeedback.text}
+              </p>
+            )}
+          </form>
+
+          {/* Language & Theme quick settings */}
+          {(onToggleLang || onToggleTheme) && (
+            <div className="grid grid-cols-2 gap-2">
+              {onToggleLang && (
+                <button
+                  type="button"
+                  onClick={onToggleLang}
+                  className="inline-flex min-h-[44px] items-center justify-between gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0F1521] px-3.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:bg-[#EEF2F6] dark:hover:bg-[#1E293B] transition-colors"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Languages className="h-4 w-4 text-[#5B6678] dark:text-[#94A3B8]" />
+                    <span>{isUr ? 'زبان' : 'Language'}</span>
+                  </span>
+                  <span className="text-[#1D4ED8] dark:text-[#60A5FA]">
+                    {isUr ? 'EN' : 'اردو'}
+                  </span>
+                </button>
+              )}
+
+              {onToggleTheme && theme && (
+                <button
+                  type="button"
+                  onClick={onToggleTheme}
+                  className="inline-flex min-h-[44px] items-center justify-between gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0F1521] px-3.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:bg-[#EEF2F6] dark:hover:bg-[#1E293B] transition-colors"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    {theme === 'dark' ? (
+                      <Sun className="h-4 w-4 text-[#F59E0B]" />
+                    ) : (
+                      <Moon className="h-4 w-4 text-[#5B6678]" />
+                    )}
+                    <span>{isUr ? 'تھیم' : 'Theme'}</span>
+                  </span>
+                  <span className="text-[#1D4ED8] dark:text-[#60A5FA]">
+                    {theme === 'dark' ? (isUr ? 'روشن' : 'Light') : (isUr ? 'ڈارک' : 'Dark')}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Default QR Code Style */}
+          {qrDesign && onChangeQrDesign && (
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowQrSettings((prev) => !prev)}
+                className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0F1521] px-3.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:bg-[#EEF2F6] dark:hover:bg-[#1E293B] transition-colors"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Palette className="h-4 w-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                  <span>{isUr ? 'ڈیفالٹ کیو آر ڈیزائن' : 'Default QR design'}</span>
+                </span>
+                <ChevronDown
+                  className={`h-4 w-4 text-[#5B6678] transition-transform ${
+                    showQrSettings ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {showQrSettings && (
+                <div className="-mt-2">
+                  <QrDesignerControls
+                    design={qrDesign}
+                    onChange={onChangeQrDesign}
+                    lang={lang}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-col gap-2.5 pt-1">
           {user.role === 'admin' && (
             <button
               type="button"
@@ -574,7 +786,7 @@ export function AuthPopupModal({ open, onClose, ...rest }: AuthPopupModalProps) 
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-6 shadow-2xl"
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-6 shadow-2xl"
           >
             <AuthModalContent {...rest} onClose={onClose} />
           </motion.div>

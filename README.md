@@ -1,0 +1,94 @@
+# QR Drop
+
+Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan the generated QR code from another phone, and receive it in real time with live transfer status.
+
+## Features
+
+- **Instant QR File Transfer** — Upload files from one phone and share via a scannable QR code or 6-character transfer code.
+- **Built-in Scanner** — Scan live using the phone camera (`jsQR`), decode a QR image from the gallery, or enter the code manually.
+- **Custom QR Code Designer** — Reshape generated QR codes with 5 module styles (`Classic`, `Rounded`, `Dots`, `Diamond`, `Pillars`), 3 corner eye styles (`Square`, `Soft`, `Circle`), 6 color themes, optional center badges (`QR`, `PDF`), and 1024×1024 PNG export.
+- **Real-Time Transfer Updates** — Live WebSocket updates (`ws`) keep sender and receiver synced on delivery status.
+- **Unique Loading Experience** — Animated QR matrix bootloader on launch plus live byte-driven progress animation during transfers.
+- **Bilingual UI (English & Urdu)** — Defaults to English (LTR) with one-tap switching to Urdu (RTL), plus Light and Dark themes.
+- **Progressive Web App (PWA)** — Installable on mobile and desktop with offline indicator, web app manifest, service worker, and install prompt banner.
+- **Unified Email-First Auth & Admin Console** — Single Sign in / Register popup that automatically detects **Admin**, **Verified**, or **New** accounts by email:
+  - Default admin email: `saad@gmail.com` (case-insensitive, configurable via `ADMIN_EMAIL`).
+  - Signed-in users get an **Account** tab on the mobile bottom bar with **Settings** (editable display name, language, theme, and default QR design).
+  - Admins get a dedicated **Admin Console** for managing users, transfers, system settings, and audit logs.
+- **Transfer History** — Recent sent and received transfers saved locally for quick reopening.
+
+## Tech Stack
+
+- **Frontend:** React 19, TypeScript, Vite 8, Tailwind CSS v4, Framer Motion, Lucide React
+- **QR & Scanning:** `qrcode`, `jsqr`
+- **Backend:** Express 4, Multer (file uploads), WebSockets (`ws`)
+- **PWA:** `vite-plugin-pwa`
+
+## Project Structure
+
+```text
+├── public/                 # PWA icons & static assets
+├── src/
+│   ├── App.tsx             # App shell, navigation, auth state, theme/language/QR preferences
+│   ├── main.tsx            # React entry point
+│   ├── index.css           # Tailwind CSS v4 entry
+│   ├── types.ts            # Shared TypeScript interfaces
+│   ├── components/
+│   │   ├── LandingPage.tsx       # Animated landing page
+│   │   ├── SendView.tsx          # File upload, QR display, designer toggle & export
+│   │   ├── ScanView.tsx          # Camera scanner, gallery decode, manual code & preview
+│   │   ├── HistoryView.tsx       # Local transfer history
+│   │   ├── StyledQrCode.tsx      # Custom canvas QR renderer, exporter & design controls
+│   │   ├── AuthView.tsx          # Unified Sign in / Register popup & user Settings panel
+│   │   ├── AdminPanel.tsx        # Administration console
+│   │   ├── MatrixLoader.tsx      # Bootloader & live transfer loader animations
+│   │   ├── FileTypeIcon.tsx      # File type iconography
+│   │   ├── PWAInstallButton.tsx  # Header install action
+│   │   ├── InstallAppBanner.tsx  # Dismissible mobile install banner
+│   │   └── OfflineIndicator.tsx  # Network connectivity banner
+│   ├── hooks/              # PWA install, online status, and WebSocket transfer hooks
+│   └── lib/                # Bilingual copy (i18n) and formatting utilities
+├── server.ts               # Express API, WebSocket server, upload handling & auth storage
+├── vite.config.ts          # Vite + PWA configuration
+├── metadata.json           # App metadata & camera permission
+└── .env.example            # Environment variable template
+```
+
+## Scripts
+
+```bash
+npm run dev      # Start full-stack dev server (tsx server.ts)
+npm run build    # Build production frontend bundle (vite build)
+npm run start    # Start production server (node server.ts)
+npm run lint     # Type-check with TypeScript (tsc --noEmit)
+```
+
+## Environment Variables
+
+Copy `.env.example` to configure optional runtime settings:
+
+| Variable | Description |
+| --- | --- |
+| `APP_URL` | Hosted application URL used for self-referential transfer links. |
+| `ADMIN_EMAIL` | Optional override for the default admin email (`saad@gmail.com`). |
+| `ADMIN_PASSCODE` | Optional preset admin passcode. If omitted, the first admin login sets the password once inside the Sign in popup. |
+
+> Never commit secrets or real `.env` files to source control.
+
+## Security Notes
+
+- Passwords are salted and hashed with Node `crypto.scryptSync` and verified using `crypto.timingSafeEqual`.
+- Bearer session tokens are stored hashed on the server and kept strictly in client memory (never persisted in `localStorage` or `sessionStorage`).
+- Uploaded files and server-side state are stored in the OS temporary directory with path-traversal protection.
+
+## Planned Roadmap
+
+1. **Password-protected transfers** — Optional 4–6 digit PIN to lock sensitive files.
+2. **Multi-file & ZIP bundling** — Share multiple files together under one QR code.
+3. **One-time self-destruct & custom expiry** — Configure download limits and expiry windows.
+4. **End-to-end encryption (E2EE)** — Encrypt files in the browser before upload.
+5. **Direct P2P WebRTC mode** — Transfer large files directly on the same network.
+
+## License
+
+Private / All rights reserved.

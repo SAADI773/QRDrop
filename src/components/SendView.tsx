@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
-import QRCode from 'qrcode';
 import {
   Check,
   Clock,
@@ -9,6 +8,7 @@ import {
   FileText,
   Image as ImageIcon,
   Loader2,
+  Palette,
   Plus,
   QrCode,
   Share2,
@@ -28,6 +28,12 @@ import {
 import { useTransferSocket } from '../hooks/useTransferSocket.ts';
 import { FileTypeIcon } from './FileTypeIcon.tsx';
 import { MatrixTransferLoader } from './MatrixLoader.tsx';
+import {
+  QrDesignerControls,
+  StyledQrCanvas,
+  exportStyledQrPng,
+} from './StyledQrCode.tsx';
+import type { QrDesignConfig } from './StyledQrCode.tsx';
 import type { HistoryItem, Language, SystemSettings, TransferInfo, UploadResponse } from '../types.ts';
 
 interface Props {
@@ -37,6 +43,8 @@ interface Props {
   activeDeleteToken: string | null;
   authToken?: string | null;
   systemSettings?: SystemSettings | null;
+  qrDesign: QrDesignConfig;
+  onChangeQrDesign: (next: QrDesignConfig) => void;
   onTransferCreated: (transfer: TransferInfo, deleteToken: string) => void;
   onTransferUpdated: (transfer: TransferInfo) => void;
   onClearActive: () => void;
@@ -51,6 +59,8 @@ export function SendView({
   activeDeleteToken,
   authToken,
   systemSettings,
+  qrDesign,
+  onChangeQrDesign,
   onTransferCreated,
   onTransferUpdated,
   onClearActive,
@@ -75,7 +85,7 @@ export function SendView({
   const [uploadingName, setUploadingName] = useState('');
   const [error, setError] = useState<string | null>(null);
 
-  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [showQrDesigner, setShowQrDesigner] = useState(false);
   const [copiedKey, setCopiedKey] = useState<'code' | 'link' | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [now, setNow] = useState(Date.now());
@@ -99,33 +109,6 @@ export function SendView({
   const shareUrl = activeTransfer
     ? `${window.location.origin}/?receive=${activeTransfer.code}`
     : '';
-
-  // Generate crisp QR code data URL on pure white background
-  useEffect(() => {
-    if (!shareUrl) {
-      setQrDataUrl(null);
-      return;
-    }
-    let cancelled = false;
-    QRCode.toDataURL(shareUrl, {
-      width: 560,
-      margin: 2,
-      errorCorrectionLevel: 'M',
-      color: {
-        dark: '#0F172A',
-        light: '#FFFFFF',
-      },
-    })
-      .then((url) => {
-        if (!cancelled) setQrDataUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) setQrDataUrl(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [shareUrl]);
 
   const uploadFile = (file: File) => {
     setError(null);
@@ -279,13 +262,8 @@ export function SendView({
   };
 
   const handleSaveQr = () => {
-    if (!qrDataUrl || !activeTransfer) return;
-    const a = document.createElement('a');
-    a.href = qrDataUrl;
-    a.download = `qrdrop-${activeTransfer.code}.png`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    if (!shareUrl || !activeTransfer) return;
+    exportStyledQrPng(shareUrl, qrDesign, `qrdrop-${activeTransfer.code}.png`);
   };
 
   // Active QR Transfer Screen
@@ -386,20 +364,37 @@ export function SendView({
                 : t.qrInstruction}
             </p>
 
-            {/* High-contrast white QR frame for instant camera scanning */}
-            <div className={`mt-5 rounded-2xl bg-white p-4 shadow-sm border border-[#E4E7EC] ${isDead ? 'opacity-30 grayscale' : ''}`}>
-              {qrDataUrl ? (
-                <img
-                  src={qrDataUrl}
-                  alt={`QR code ${activeTransfer.code}`}
-                  className="h-56 w-56 sm:h-64 sm:w-64 select-none rounded-lg"
-                />
-              ) : (
-                <div className="flex h-56 w-56 sm:h-64 sm:w-64 items-center justify-center rounded-lg bg-[#F8FAFC]">
-                  <Loader2 className="h-8 w-8 animate-spin text-[#1D4ED8]" />
-                </div>
-              )}
+            {/* High-contrast white QR frame with custom user-designed shape & colors */}
+            <div className={`mt-5 rounded-3xl bg-white p-4 shadow-sm border border-[#E4E7EC] ${isDead ? 'opacity-30 grayscale' : ''}`}>
+              <StyledQrCanvas
+                value={shareUrl}
+                design={qrDesign}
+                className="h-56 w-56 sm:h-64 sm:w-64"
+              />
             </div>
+
+            {!isDead && (
+              <button
+                type="button"
+                onClick={() => setShowQrDesigner((prev) => !prev)}
+                className="mt-3.5 inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#1A2233] px-3.5 py-1.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] transition-colors hover:bg-[#EEF2F6] dark:hover:bg-[#232D3F]"
+              >
+                <Palette className="h-3.5 w-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                <span>
+                  {showQrDesigner
+                    ? lang === 'ur' ? 'ڈیزائن پینل چھپائیں' : 'Hide QR designer'
+                    : lang === 'ur' ? 'کیو آر کی شکل بدلیں' : 'Reshape QR code'}
+                </span>
+              </button>
+            )}
+
+            {!isDead && showQrDesigner && (
+              <QrDesignerControls
+                design={qrDesign}
+                onChange={onChangeQrDesign}
+                lang={lang}
+              />
+            )}
 
             {/* 6-character manual pairing code */}
             {!isDead && (

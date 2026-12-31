@@ -27,6 +27,8 @@ import { ScanView } from './components/ScanView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { AuthPopupModal, AuthView } from './components/AuthView.tsx';
 import { AdminPanel } from './components/AdminPanel.tsx';
+import { DEFAULT_QR_DESIGN } from './components/StyledQrCode.tsx';
+import type { QrDesignConfig } from './components/StyledQrCode.tsx';
 import type {
   ActiveTab,
   AuthPublicStatus,
@@ -41,7 +43,24 @@ const STORAGE_KEYS = {
   lang: 'qrdrop_lang_v2',
   theme: 'qrdrop_theme',
   history: 'qrdrop_history',
+  qrDesign: 'qrdrop_qr_design',
 };
+
+function readInitialQrDesign(): QrDesignConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.qrDesign);
+    if (!raw) return DEFAULT_QR_DESIGN;
+    const parsed = JSON.parse(raw) as Partial<QrDesignConfig>;
+    return {
+      shape: parsed.shape || DEFAULT_QR_DESIGN.shape,
+      eye: parsed.eye || DEFAULT_QR_DESIGN.eye,
+      paletteId: parsed.paletteId || DEFAULT_QR_DESIGN.paletteId,
+      centerLogo: parsed.centerLogo || DEFAULT_QR_DESIGN.centerLogo,
+    };
+  } catch {
+    return DEFAULT_QR_DESIGN;
+  }
+}
 
 function readInitialLang(): Language {
   try {
@@ -92,6 +111,7 @@ export default function App() {
   const [lang, setLang] = useState<Language>(readInitialLang);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [history, setHistory] = useState<HistoryItem[]>(readInitialHistory);
+  const [qrDesign, setQrDesign] = useState<QrDesignConfig>(readInitialQrDesign);
 
   // Auth state held strictly in memory (never written to localStorage/sessionStorage)
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
@@ -155,6 +175,14 @@ export default function App() {
       // Ignore storage errors
     }
   }, [history]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.qrDesign, JSON.stringify(qrDesign));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [qrDesign]);
 
   const handleConsumeInitialCode = useCallback(() => {
     setPendingReceiveCode(null);
@@ -251,10 +279,22 @@ export default function App() {
     }
   }, []);
 
+  const handleUserUpdated = useCallback((updated: AuthUser) => {
+    setAuthUser(updated);
+  }, []);
+
   const handleLogout = useCallback(() => {
     setAuthUser(null);
     setAuthToken(null);
     setActiveTab((prev) => (prev === 'admin' ? 'home' : prev));
+  }, []);
+
+  const handleToggleLang = useCallback(() => {
+    setLang((prev) => (prev === 'ur' ? 'en' : 'ur'));
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
   const handleReplayBoot = useCallback(() => {
@@ -273,9 +313,13 @@ export default function App() {
     { id: 'send', label: t.navSend },
     { id: 'scan', label: t.navScan },
     { id: 'history', label: t.navHistory },
-    authUser?.role === 'admin'
-      ? { id: 'admin', label: isUr ? 'ایڈمن' : 'Admin' }
-      : { id: 'auth', label: authUser ? authUser.name.split(' ')[0] : isUr ? 'اکاؤنٹ' : 'Sign in' },
+    ...(authUser
+      ? [
+          authUser.role === 'admin'
+            ? { id: 'admin' as ActiveTab, label: isUr ? 'ایڈمن' : 'Admin' }
+            : { id: 'auth' as ActiveTab, label: authUser.name.split(' ')[0] },
+        ]
+      : []),
   ];
 
   const announcement = authStatus?.settings.maintenanceNotice?.trim();
@@ -406,9 +450,10 @@ export default function App() {
                 <LandingPage
                   t={t}
                   lang={lang}
+                  isSignedIn={Boolean(authUser)}
                   onNavigate={handleNavigate}
                   onReplayBoot={handleReplayBoot}
-                  onToggleLang={() => setLang((prev) => (prev === 'ur' ? 'en' : 'ur'))}
+                  onToggleLang={handleToggleLang}
                 />
               </motion.div>
             ) : activeTab === 'admin' && authUser?.role === 'admin' && authToken ? (
@@ -441,9 +486,15 @@ export default function App() {
                   authStatus={authStatus}
                   authToken={authToken}
                   onAuthSuccess={handleAuthSuccess}
+                  onUserUpdated={handleUserUpdated}
                   onLogout={handleLogout}
                   onOpenAdmin={() => handleNavigate('admin')}
                   onRefreshStatus={fetchAuthStatus}
+                  theme={theme}
+                  onToggleTheme={handleToggleTheme}
+                  onToggleLang={handleToggleLang}
+                  qrDesign={qrDesign}
+                  onChangeQrDesign={setQrDesign}
                 />
               </motion.div>
             ) : (
@@ -464,6 +515,8 @@ export default function App() {
                       activeDeleteToken={activeDeleteToken}
                       authToken={authToken}
                       systemSettings={authStatus?.settings ?? null}
+                      qrDesign={qrDesign}
+                      onChangeQrDesign={setQrDesign}
                       onTransferCreated={handleTransferCreated}
                       onTransferUpdated={handleTransferUpdated}
                       onClearActive={handleClearActive}
@@ -577,15 +630,19 @@ export default function App() {
           aria-label="Primary"
           className="fixed bottom-0 left-0 right-0 z-40 lg:hidden border-t border-[#E4E7EC] dark:border-[#1E293B] bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-md pb-safe"
         >
-          <div className="grid grid-cols-5 h-[62px] items-center">
+          <div className={`grid ${authUser ? 'grid-cols-5' : 'grid-cols-4'} h-[62px] items-center`}>
             {([
               { id: 'home', label: t.navHome, icon: Home },
               { id: 'send', label: t.navSend, icon: Upload },
               { id: 'scan', label: t.navScan, icon: ScanLine },
               { id: 'history', label: t.navHistory, icon: History },
-              authUser?.role === 'admin'
-                ? { id: 'admin', label: isUr ? 'ایڈمن' : 'Admin', icon: Shield }
-                : { id: 'auth', label: isUr ? 'اکاؤنٹ' : 'Account', icon: User },
+              ...(authUser
+                ? [
+                    authUser.role === 'admin'
+                      ? { id: 'admin' as ActiveTab, label: isUr ? 'ایڈمن' : 'Admin', icon: Shield }
+                      : { id: 'auth' as ActiveTab, label: isUr ? 'اکاؤنٹ' : 'Account', icon: User },
+                  ]
+                : []),
             ] as { id: ActiveTab; label: string; icon: typeof Home }[]).map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
@@ -618,12 +675,18 @@ export default function App() {
           authStatus={authStatus}
           authToken={authToken}
           onAuthSuccess={handleAuthSuccess}
+          onUserUpdated={handleUserUpdated}
           onLogout={handleLogout}
           onOpenAdmin={() => {
             setAuthModalOpen(false);
             handleNavigate('admin');
           }}
           onRefreshStatus={fetchAuthStatus}
+          theme={theme}
+          onToggleTheme={handleToggleTheme}
+          onToggleLang={handleToggleLang}
+          qrDesign={qrDesign}
+          onChangeQrDesign={setQrDesign}
         />
 
         <InstallAppBanner lang={lang} />
