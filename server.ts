@@ -2355,7 +2355,17 @@ app.use('/api', (_err: unknown, _req: Request, res: Response, _next: NextFunctio
 async function startServer() {
   const httpServer = http.createServer(app);
 
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+  httpServer.on('upgrade', (req, socket, head) => {
+    const rawUrl = req.url || '';
+    const qIdx = rawUrl.indexOf('?');
+    const pathname = qIdx !== -1 ? rawUrl.slice(0, qIdx) : rawUrl;
+    if (pathname === '/ws') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    }
+  });
   const aliveMap = new WeakMap<WebSocket, boolean>();
   const socketRoomMap = new WeakMap<WebSocket, string>();
   const lastClientProgressMap = new WeakMap<WebSocket, number>();
@@ -2498,13 +2508,37 @@ async function startServer() {
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: !hmrDisabled,
+        ws: hmrDisabled ? false : { server: httpServer },
       },
       appType: 'spa',
     });
+    if (hmrDisabled) {
+      app.get('/@vite/client', async (_req, res, next) => {
+        try {
+          const result = await vite.transformRequest('/@vite/client');
+          if (!result) {
+            next();
+            return;
+          }
+          const patched = result.code.replace(
+            'transport.connect(createHMRHandler(handleMessage));',
+            '/* HMR disabled */',
+          );
+          res
+            .status(200)
+            .type('application/javascript')
+            .set('Cache-Control', 'no-cache')
+            .send(patched);
+        } catch {
+          next();
+        }
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
