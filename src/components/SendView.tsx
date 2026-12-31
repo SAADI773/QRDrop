@@ -28,19 +28,20 @@ import {
 import { useTransferSocket } from '../hooks/useTransferSocket.ts';
 import { FileTypeIcon } from './FileTypeIcon.tsx';
 import { MatrixTransferLoader } from './MatrixLoader.tsx';
-import type { HistoryItem, Language, TransferInfo, UploadResponse } from '../types.ts';
-
-const MAX_SIZE_BYTES = 50 * 1024 * 1024;
+import type { HistoryItem, Language, SystemSettings, TransferInfo, UploadResponse } from '../types.ts';
 
 interface Props {
   t: Copy;
   lang: Language;
   activeTransfer: TransferInfo | null;
   activeDeleteToken: string | null;
+  authToken?: string | null;
+  systemSettings?: SystemSettings | null;
   onTransferCreated: (transfer: TransferInfo, deleteToken: string) => void;
   onTransferUpdated: (transfer: TransferInfo) => void;
   onClearActive: () => void;
   onRecordHistory: (item: HistoryItem) => void;
+  onOpenAuth?: () => void;
 }
 
 export function SendView({
@@ -48,17 +49,25 @@ export function SendView({
   lang,
   activeTransfer,
   activeDeleteToken,
+  authToken,
+  systemSettings,
   onTransferCreated,
   onTransferUpdated,
   onClearActive,
   onRecordHistory,
+  onOpenAuth,
 }: Props) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pdfInputRef = useRef<HTMLInputElement>(null);
 
+  const maxSizeMb = systemSettings?.maxFileSizeMb ?? 50;
+  const maxBytes = maxSizeMb * 1024 * 1024;
+
   const [isDragging, setIsDragging] = useState(false);
   const [oneTime, setOneTime] = useState(false);
-  const [ttlMinutes, setTtlMinutes] = useState<15 | 30 | 60>(30);
+  const [ttlMinutes, setTtlMinutes] = useState<15 | 30 | 60>(
+    systemSettings?.defaultTtlMinutes ?? 30,
+  );
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadedBytes, setUploadedBytes] = useState(0);
@@ -120,8 +129,12 @@ export function SendView({
 
   const uploadFile = (file: File) => {
     setError(null);
-    if (file.size > MAX_SIZE_BYTES) {
-      setError(t.fileTooLarge);
+    if (file.size > maxBytes) {
+      setError(
+        lang === 'ur'
+          ? `فائل ${maxSizeMb} MB سے بڑی ہے۔ براہ کرم چھوٹی فائل منتخب کریں۔`
+          : `File exceeds the ${maxSizeMb} MB limit set by admin.`,
+      );
       return;
     }
     if (file.size === 0) {
@@ -143,6 +156,9 @@ export function SendView({
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/transfers');
+    if (authToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
+    }
 
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable) {
@@ -174,7 +190,24 @@ export function SendView({
           setError(t.uploadFailed);
         }
       } else if (xhr.status === 413) {
-        setError(t.fileTooLarge);
+        setError(
+          lang === 'ur'
+            ? `فائل ${maxSizeMb} MB سے بڑی ہے۔`
+            : `File exceeds the ${maxSizeMb} MB limit.`,
+        );
+      } else if (xhr.status === 401) {
+        setError(
+          lang === 'ur'
+            ? 'اپلوڈ کرنے کے لیے لاگ ان کرنا لازمی ہے۔'
+            : 'Please sign in before uploading files.',
+        );
+        onOpenAuth?.();
+      } else if (xhr.status === 403) {
+        setError(
+          lang === 'ur'
+            ? 'نئی فائلیں اپلوڈ کرنا فی الحال ایڈمن کی جانب سے بند ہے۔'
+            : 'New public uploads are currently paused by the administrator.',
+        );
       } else {
         setError(t.uploadFailed);
       }

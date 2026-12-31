@@ -7,14 +7,25 @@ import os from 'os';
 import crypto from 'crypto';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { TransferEvent, TransferInfo, TransferStatus } from './src/types.ts';
+import type {
+  AdminOverview,
+  AuditLogEntry,
+  AuthUser,
+  SystemSettings,
+  TransferEvent,
+  TransferInfo,
+  TransferStatus,
+  UserRole,
+} from './src/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
-const MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
+const HARD_MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB ceiling
 const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 const CODE_LENGTH = 6;
 const CODE_REGEX = /^[A-Z0-9]{6}$/;
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const SAFE_PREVIEW_MIMES = new Set([
   'application/pdf',
@@ -25,7 +36,26 @@ const SAFE_PREVIEW_MIMES = new Set([
 ]);
 
 const UPLOAD_DIR = path.resolve(os.tmpdir(), 'qrdrop-uploads');
+const STORE_PATH = path.resolve(os.tmpdir(), 'qrdrop-admin-store.json');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+interface StoredUser {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  status: 'active' | 'suspended';
+  passwordHash: string; // scrypt salt:hash (empty for ephemeral guest)
+  createdAt: number;
+  lastLoginAt: number;
+  transfersCount: number;
+}
+
+interface StoredSession {
+  tokenHash: string;
+  userId: string;
+  expiresAt: number;
+}
 
 interface StoredTransfer {
   code: string;
@@ -37,6 +67,7 @@ interface StoredTransfer {
   expiresAt: number;
   oneTime: boolean;
   senderDevice: string;
+  ownerUserId?: string;
   deleteToken: string;
   status: TransferStatus;
   downloadCount: number;
@@ -47,8 +78,193 @@ interface StoredTransfer {
   oneTimeCleanupTimer?: ReturnType<typeof setTimeout>;
 }
 
+interface PersistedState {
+  users: StoredUser[];
+  settings: SystemSettings;
+  auditLogs: AuditLogEntry[];
+}
+
+const DEFAULT_SETTINGS: SystemSettings = {
+  maxFileSizeMb: 50,
+  defaultTtlMinutes: 30,
+  allowPublicUploads: true,
+  requireAuthForUpload: false,
+  allowGuestDemo: true,
+  maintenanceNotice: '',
+};
+
+const users = new Map<string, StoredUser>();
+const sessions = new Map<string, StoredSession>();
 const transfers = new Map<string, StoredTransfer>();
 const roomSockets = new Map<string, Set<WebSocket>>();
+let settings: SystemSettings = { ...DEFAULT_SETTINGS };
+let auditLogs: AuditLogEntry[] = [];
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash || !storedHash.includes(':')) return false;
+  const [salt, expectedHex] = storedHash.split(':');
+  if (!salt || !expectedHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function safeCompareStrings(a: string, b: string): boolean {
+  const ba = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function loadStateFromDisk(): void {
+  try {
+    if (!fs.existsSync(STORE_PATH)) return;
+    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    if (Array.isArray(parsed.users)) {
+      for (const u of parsed.users) {
+        if (u && typeof u.id === 'string' && typeof u.email === 'string') {
+          users.set(u.id, u);
+        }
+      }
+    }
+    if (parsed.settings && typeof parsed.settings === 'object') {
+      settings = {
+        ...DEFAULT_SETTINGS,
+        ...parsed.settings,
+      };
+    }
+    if (Array.isArray(parsed.auditLogs)) {
+      auditLogs = parsed.auditLogs.slice(-200);
+    }
+  } catch {
+    // Ignore corrupt store file and start clean
+  }
+}
+
+function saveStateToDisk(): void {
+  try {
+    const payload: PersistedState = {
+      users: Array.from(users.values()).filter((u) => u.role !== 'guest'),
+      settings,
+      auditLogs: auditLogs.slice(-200),
+    };
+    fs.writeFileSync(STORE_PATH, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Best-effort persistence
+  }
+}
+
+loadStateFromDisk();
+
+function addAudit(
+  category: AuditLogEntry['category'],
+  action: string,
+  actor: string,
+  target?: string,
+): void {
+  auditLogs.push({
+    id: crypto.randomBytes(6).toString('hex'),
+    timestamp: Date.now(),
+    category,
+    action,
+    actor: actor.slice(0, 80),
+    target: target ? target.slice(0, 120) : undefined,
+  });
+  if (auditLogs.length > 200) {
+    auditLogs = auditLogs.slice(-200);
+  }
+  saveStateToDisk();
+}
+
+function getEnvAdminConfig(): { email: string; passcode: string } | null {
+  const passcode = (process.env.ADMIN_PASSCODE || '').trim();
+  if (!passcode) return null;
+  const email = (process.env.ADMIN_EMAIL || 'admin@local').trim().toLowerCase();
+  return { email, passcode };
+}
+
+function hasClaimedAdmin(): boolean {
+  for (const u of users.values()) {
+    if (u.role === 'admin' && u.passwordHash) return true;
+  }
+  return false;
+}
+
+function isAdminConfigured(): boolean {
+  return Boolean(getEnvAdminConfig()) || hasClaimedAdmin();
+}
+
+function toPublicUser(u: StoredUser): AuthUser {
+  return {
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    role: u.role,
+    status: u.status,
+    createdAt: u.createdAt,
+    lastLoginAt: u.lastLoginAt,
+    transfersCount: u.transfersCount,
+  };
+}
+
+function createSession(userId: string): string {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashToken(token);
+  sessions.set(tokenHash, {
+    tokenHash,
+    userId,
+    expiresAt: Date.now() + SESSION_TTL_MS,
+  });
+  return token;
+}
+
+function revokeUserSessions(userId: string): void {
+  for (const [k, s] of sessions.entries()) {
+    if (s.userId === userId) {
+      sessions.delete(k);
+    }
+  }
+}
+
+function getAuthenticatedUser(req: Request): { user: StoredUser; tokenHash: string } | null {
+  const authHeader = req.header('Authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  const tokenHash = hashToken(token);
+  const sess = sessions.get(tokenHash);
+  if (!sess) return null;
+  if (Date.now() >= sess.expiresAt) {
+    sessions.delete(tokenHash);
+    return null;
+  }
+  const user = users.get(sess.userId);
+  if (!user || user.status === 'suspended') {
+    sessions.delete(tokenHash);
+    return null;
+  }
+  return { user, tokenHash };
+}
+
+function findUserByEmail(email: string): StoredUser | undefined {
+  const normalized = email.trim().toLowerCase();
+  for (const u of users.values()) {
+    if (u.email.toLowerCase() === normalized) return u;
+  }
+  return undefined;
+}
 
 function generateCode(): string {
   let code = '';
@@ -71,10 +287,10 @@ function sanitizeDisplayFileName(rawName: string): string {
   return cleaned.length > 0 ? cleaned : 'file';
 }
 
-function sanitizeDeviceLabel(raw: unknown): string {
-  if (typeof raw !== 'string') return 'Unknown device';
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 48);
-  return cleaned.length > 0 ? cleaned : 'Unknown device';
+function sanitizeText(raw: unknown, fallback: string, maxLen: number): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLen);
+  return cleaned.length > 0 ? cleaned : fallback;
 }
 
 function buildContentDisposition(disposition: 'attachment' | 'inline', fileName: string): string {
@@ -186,168 +402,6 @@ function expireRecord(record: StoredTransfer): void {
   });
 }
 
-// Cleanup expired transfers every 60 seconds and prune old metadata after 2 hours
-setInterval(() => {
-  const now = Date.now();
-  for (const [code, record] of transfers.entries()) {
-    if (now >= record.expiresAt && record.status !== 'expired' && record.status !== 'deleted') {
-      expireRecord(record);
-    }
-    if (now >= record.expiresAt + 2 * 60 * 60 * 1000) {
-      if (!record.fileDeleted) {
-        safeUnlink(record.storedFileName);
-        record.fileDeleted = true;
-      }
-      transfers.delete(code);
-      roomSockets.delete(code);
-    }
-  }
-}, 60_000).unref();
-
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    cb(null, UPLOAD_DIR);
-  },
-  filename: (_req, _file, cb) => {
-    cb(null, `${crypto.randomUUID()}.bin`);
-  },
-});
-
-const upload = multer({
-  storage,
-  limits: {
-    fileSize: MAX_FILE_SIZE_BYTES,
-    files: 1,
-  },
-});
-
-const app = express();
-app.disable('x-powered-by');
-app.set('trust proxy', 1);
-app.use(express.json({ limit: '64kb' }));
-
-// Security headers for API routes
-app.use('/api', (_req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Cache-Control', 'no-store');
-  next();
-});
-
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true });
-});
-
-// Upload a file and create a live QR transfer session
-app.post('/api/transfers', (req: Request, res: Response) => {
-  upload.single('file')(req, res, (err: unknown) => {
-    if (err instanceof multer.MulterError) {
-      if (err.code === 'LIMIT_FILE_SIZE') {
-        res.status(413).json({ error: 'FILE_TOO_LARGE', maxBytes: MAX_FILE_SIZE_BYTES });
-        return;
-      }
-      res.status(400).json({ error: 'UPLOAD_ERROR' });
-      return;
-    }
-    if (err) {
-      res.status(500).json({ error: 'UPLOAD_FAILED' });
-      return;
-    }
-
-    const file = req.file;
-    if (!file) {
-      res.status(400).json({ error: 'NO_FILE' });
-      return;
-    }
-
-    // Properly decode UTF-8 filenames sent by browsers in multipart headers
-    let originalName = file.originalname || 'file';
-    try {
-      const latin1Buf = Buffer.from(originalName, 'latin1');
-      const utf8Decoded = latin1Buf.toString('utf8');
-      if (!utf8Decoded.includes('\uFFFD')) {
-        originalName = utf8Decoded;
-      }
-    } catch {
-      // Keep originalName as fallback
-    }
-
-    const ttlRaw = Number(req.body?.ttlMinutes);
-    const allowedTtls = new Set([15, 30, 60]);
-    const ttlMinutes = allowedTtls.has(ttlRaw) ? ttlRaw : 30;
-    const oneTime = req.body?.oneTime === 'true' || req.body?.oneTime === '1';
-    const senderDevice = sanitizeDeviceLabel(req.body?.senderDevice);
-    const mimeType =
-      typeof file.mimetype === 'string' && file.mimetype.length > 0 && file.mimetype.length <= 120
-        ? file.mimetype.toLowerCase()
-        : 'application/octet-stream';
-
-    const now = Date.now();
-    const code = generateCode();
-    const deleteToken = crypto.randomBytes(24).toString('base64url');
-    const record: StoredTransfer = {
-      code,
-      fileName: sanitizeDisplayFileName(originalName),
-      mimeType,
-      size: file.size,
-      storedFileName: file.filename,
-      createdAt: now,
-      expiresAt: now + ttlMinutes * 60 * 1000,
-      oneTime,
-      senderDevice,
-      deleteToken,
-      status: 'active',
-      downloadCount: 0,
-      scanCount: 0,
-      events: [],
-      fileDeleted: false,
-    };
-
-    pushEvent(record, 'created', senderDevice);
-    transfers.set(code, record);
-
-    res.status(201).json({
-      transfer: toPublicTransfer(record),
-      deleteToken,
-    });
-  });
-});
-
-// Get transfer metadata (and optionally record a scan event)
-app.get('/api/transfers/:code', (req: Request, res: Response) => {
-  const code = normalizeCode(req.params.code || '');
-  if (!code) {
-    res.status(400).json({ error: 'INVALID_CODE' });
-    return;
-  }
-
-  const record = transfers.get(code);
-  if (!record) {
-    res.status(404).json({ error: 'NOT_FOUND' });
-    return;
-  }
-
-  if (isExpired(record) && record.status !== 'expired' && record.status !== 'deleted') {
-    expireRecord(record);
-  }
-
-  const notifyScan = req.query.notify === '1';
-  if (notifyScan && !record.fileDeleted && record.status !== 'expired' && record.status !== 'deleted') {
-    const device = sanitizeDeviceLabel(req.query.device);
-    record.scanCount += 1;
-    record.lastReceiverDevice = device;
-    if (record.status === 'active') {
-      record.status = 'scanned';
-    }
-    pushEvent(record, 'scanned', device);
-    broadcastTransfer(code, {
-      type: 'transfer:updated',
-      transfer: toPublicTransfer(record),
-    });
-  }
-
-  res.json({ transfer: toPublicTransfer(record) });
-});
-
 function matchesSafePreviewMagicBytes(filePath: string, mimeType: string): boolean {
   let fd: number | null = null;
   try {
@@ -389,7 +443,680 @@ function matchesSafePreviewMagicBytes(filePath: string, mimeType: string): boole
   }
 }
 
-// Safe inline preview for images & PDFs only
+// Periodic cleanup of expired transfers and sessions
+setInterval(() => {
+  const now = Date.now();
+  for (const [code, record] of transfers.entries()) {
+    if (now >= record.expiresAt && record.status !== 'expired' && record.status !== 'deleted') {
+      expireRecord(record);
+    }
+    if (now >= record.expiresAt + 2 * 60 * 60 * 1000) {
+      if (!record.fileDeleted) {
+        safeUnlink(record.storedFileName);
+        record.fileDeleted = true;
+      }
+      transfers.delete(code);
+      roomSockets.delete(code);
+    }
+  }
+  for (const [tokenHash, sess] of sessions.entries()) {
+    if (now >= sess.expiresAt) {
+      sessions.delete(tokenHash);
+    }
+  }
+}, 60_000).unref();
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, UPLOAD_DIR);
+  },
+  filename: (_req, _file, cb) => {
+    cb(null, `${crypto.randomUUID()}.bin`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: {
+    fileSize: HARD_MAX_FILE_SIZE_BYTES,
+    files: 1,
+  },
+});
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '64kb' }));
+
+app.use('/api', (_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+// Middleware helpers
+function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const auth = getAuthenticatedUser(req);
+  if (!auth) {
+    res.status(401).json({ error: 'UNAUTHORIZED' });
+    return;
+  }
+  res.locals.authUser = auth.user;
+  res.locals.tokenHash = auth.tokenHash;
+  next();
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const auth = getAuthenticatedUser(req);
+  if (!auth) {
+    res.status(401).json({ error: 'UNAUTHORIZED' });
+    return;
+  }
+  if (auth.user.role !== 'admin') {
+    res.status(403).json({ error: 'FORBIDDEN' });
+    return;
+  }
+  res.locals.authUser = auth.user;
+  res.locals.tokenHash = auth.tokenHash;
+  next();
+}
+
+// Health check
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// AUTH ROUTES (Demo user accounts + one-time first-run Admin claim)
+// ---------------------------------------------------------------------------
+
+app.get('/api/auth/status', (_req, res) => {
+  res.json({
+    adminConfigured: isAdminConfigured(),
+    settings,
+  });
+});
+
+app.get('/api/auth/me', requireAuth, (_req, res) => {
+  const user = res.locals.authUser as StoredUser;
+  res.json({ user: toPublicUser(user) });
+});
+
+// One-time atomic first-run admin setup (locks immediately once claimed or when ADMIN_PASSCODE is set)
+app.post('/api/auth/admin-setup', (req: Request, res: Response) => {
+  if (isAdminConfigured()) {
+    res.status(409).json({ error: 'ADMIN_ALREADY_CONFIGURED' });
+    return;
+  }
+
+  const name = sanitizeText(req.body?.name, 'Administrator', 60);
+  const email = sanitizeText(req.body?.email, '', 120).toLowerCase();
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!EMAIL_REGEX.test(email)) {
+    res.status(400).json({ error: 'INVALID_EMAIL' });
+    return;
+  }
+  if (password.length < 8 || password.length > 128) {
+    res.status(400).json({ error: 'WEAK_PASSWORD' });
+    return;
+  }
+
+  const now = Date.now();
+  const admin: StoredUser = {
+    id: crypto.randomUUID(),
+    name,
+    email,
+    role: 'admin',
+    status: 'active',
+    passwordHash: hashPassword(password),
+    createdAt: now,
+    lastLoginAt: now,
+    transfersCount: 0,
+  };
+  users.set(admin.id, admin);
+  const token = createSession(admin.id);
+  addAudit('admin', 'First-run admin account claimed', admin.email);
+  res.status(201).json({ user: toPublicUser(admin), token });
+});
+
+// Register a demo user account
+app.post('/api/auth/register', (req: Request, res: Response) => {
+  const name = sanitizeText(req.body?.name, '', 60);
+  const email = sanitizeText(req.body?.email, '', 120).toLowerCase();
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!name || name.length < 2) {
+    res.status(400).json({ error: 'INVALID_NAME' });
+    return;
+  }
+  if (!EMAIL_REGEX.test(email)) {
+    res.status(400).json({ error: 'INVALID_EMAIL' });
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'WEAK_PASSWORD' });
+    return;
+  }
+
+  const envAdmin = getEnvAdminConfig();
+  if (findUserByEmail(email) || (envAdmin && envAdmin.email === email)) {
+    res.status(409).json({ error: 'EMAIL_EXISTS' });
+    return;
+  }
+
+  const now = Date.now();
+  const user: StoredUser = {
+    id: crypto.randomUUID(),
+    name,
+    email,
+    role: 'user',
+    status: 'active',
+    passwordHash: hashPassword(password),
+    createdAt: now,
+    lastLoginAt: now,
+    transfersCount: 0,
+  };
+  users.set(user.id, user);
+  const token = createSession(user.id);
+  addAudit('auth', 'Demo user registered', user.email);
+  res.status(201).json({ user: toPublicUser(user), token });
+});
+
+// Sign in (handles env-configured admin OR stored user/admin accounts)
+app.post('/api/auth/login', (req: Request, res: Response) => {
+  const email = sanitizeText(req.body?.email, '', 120).toLowerCase();
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!email || !password) {
+    res.status(400).json({ error: 'INVALID_CREDENTIALS' });
+    return;
+  }
+
+  // Env-configured admin passcode always takes precedence
+  const envAdmin = getEnvAdminConfig();
+  if (envAdmin && email === envAdmin.email && safeCompareStrings(password, envAdmin.passcode)) {
+    let admin = findUserByEmail(envAdmin.email);
+    const now = Date.now();
+    if (!admin) {
+      admin = {
+        id: 'env-admin',
+        name: 'Administrator',
+        email: envAdmin.email,
+        role: 'admin',
+        status: 'active',
+        passwordHash: '',
+        createdAt: now,
+        lastLoginAt: now,
+        transfersCount: 0,
+      };
+      users.set(admin.id, admin);
+    } else {
+      admin.role = 'admin';
+      admin.status = 'active';
+      admin.lastLoginAt = now;
+    }
+    const token = createSession(admin.id);
+    addAudit('auth', 'Admin signed in via environment passcode', admin.email);
+    res.json({ user: toPublicUser(admin), token });
+    return;
+  }
+
+  const user = findUserByEmail(email);
+  if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
+    res.status(401).json({ error: 'INVALID_CREDENTIALS' });
+    return;
+  }
+  if (user.status === 'suspended') {
+    res.status(403).json({ error: 'ACCOUNT_SUSPENDED' });
+    return;
+  }
+
+  user.lastLoginAt = Date.now();
+  const token = createSession(user.id);
+  addAudit('auth', `${user.role === 'admin' ? 'Admin' : 'User'} signed in`, user.email);
+  res.json({ user: toPublicUser(user), token });
+});
+
+// Ephemeral non-admin demo guest session (no hardcoded secrets)
+app.post('/api/auth/demo-guest', (_req, res) => {
+  if (!settings.allowGuestDemo) {
+    res.status(403).json({ error: 'GUEST_DISABLED' });
+    return;
+  }
+
+  const tag = crypto.randomBytes(2).toString('hex').toUpperCase();
+  const now = Date.now();
+  const guest: StoredUser = {
+    id: `guest-${crypto.randomUUID()}`,
+    name: `Demo User ${tag}`,
+    email: `guest-${tag.toLowerCase()}@demo.local`,
+    role: 'guest',
+    status: 'active',
+    passwordHash: '',
+    createdAt: now,
+    lastLoginAt: now,
+    transfersCount: 0,
+  };
+  users.set(guest.id, guest);
+  const token = createSession(guest.id);
+  addAudit('auth', 'Demo guest session started', guest.email);
+  res.status(201).json({ user: toPublicUser(guest), token });
+});
+
+app.post('/api/auth/logout', requireAuth, (_req, res) => {
+  const tokenHash = res.locals.tokenHash as string;
+  const user = res.locals.authUser as StoredUser;
+  sessions.delete(tokenHash);
+  addAudit('auth', 'Signed out', user.email);
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// ADMIN ROUTES (requireAuth + role === 'admin')
+// ---------------------------------------------------------------------------
+
+app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  const now = Date.now();
+  let activeTransfers = 0;
+  let completedTransfers = 0;
+  let totalDownloads = 0;
+  let totalScans = 0;
+  let activeStorageBytes = 0;
+
+  const buckets = new Map<string, { count: number; bytes: number }>();
+  const bumpBucket = (label: string, size: number) => {
+    const existing = buckets.get(label) || { count: 0, bytes: 0 };
+    existing.count += 1;
+    existing.bytes += size;
+    buckets.set(label, existing);
+  };
+
+  for (const record of transfers.values()) {
+    if (isExpired(record) && record.status !== 'expired' && record.status !== 'deleted') {
+      expireRecord(record);
+    }
+    if (!record.fileDeleted && record.status !== 'expired' && record.status !== 'deleted') {
+      activeTransfers += 1;
+      activeStorageBytes += record.size;
+    }
+    if (record.status === 'completed' || record.downloadCount > 0) {
+      completedTransfers += 1;
+    }
+    totalDownloads += record.downloadCount;
+    totalScans += record.scanCount;
+
+    if (record.mimeType === 'application/pdf') bumpBucket('PDF', record.size);
+    else if (record.mimeType.startsWith('image/')) bumpBucket('Images', record.size);
+    else if (record.mimeType.startsWith('video/')) bumpBucket('Video', record.size);
+    else if (record.mimeType.includes('zip') || record.mimeType.includes('tar')) bumpBucket('Archives', record.size);
+    else bumpBucket('Other', record.size);
+  }
+
+  let activeSessions = 0;
+  for (const sess of sessions.values()) {
+    if (now < sess.expiresAt) activeSessions += 1;
+  }
+
+  const allUsers = Array.from(users.values());
+  const overview: AdminOverview = {
+    totalTransfers: transfers.size,
+    activeTransfers,
+    completedTransfers,
+    totalDownloads,
+    totalScans,
+    activeStorageBytes,
+    totalUsers: allUsers.length,
+    activeUsers: allUsers.filter((u) => u.status === 'active').length,
+    activeSessions,
+    typeBreakdown: Array.from(buckets.entries()).map(([label, v]) => ({
+      label,
+      count: v.count,
+      bytes: v.bytes,
+    })),
+    settings,
+  };
+
+  res.json({ overview });
+});
+
+app.get('/api/admin/transfers', requireAdmin, (_req, res) => {
+  const list = Array.from(transfers.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map((r) => {
+      if (isExpired(r) && r.status !== 'expired' && r.status !== 'deleted') {
+        expireRecord(r);
+      }
+      return toPublicTransfer(r);
+    });
+  res.json({ transfers: list });
+});
+
+app.delete('/api/admin/transfers/:code', requireAdmin, (_req, res) => {
+  const admin = res.locals.authUser as StoredUser;
+  const code = normalizeCode(_req.params.code || '');
+  if (!code) {
+    res.status(400).json({ error: 'INVALID_CODE' });
+    return;
+  }
+  const record = transfers.get(code);
+  if (!record) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+
+  if (record.oneTimeCleanupTimer) {
+    clearTimeout(record.oneTimeCleanupTimer);
+    record.oneTimeCleanupTimer = undefined;
+  }
+  if (!record.fileDeleted) {
+    safeUnlink(record.storedFileName);
+    record.fileDeleted = true;
+  }
+  record.status = 'deleted';
+  pushEvent(record, 'deleted', 'Admin');
+  broadcastTransfer(code, {
+    type: 'transfer:updated',
+    transfer: toPublicTransfer(record),
+  });
+  addAudit('admin', 'Force-deleted transfer', admin.email, `${code} (${record.fileName})`);
+  res.json({ ok: true, transfer: toPublicTransfer(record) });
+});
+
+app.post('/api/admin/transfers/:code/extend', requireAdmin, (req, res) => {
+  const admin = res.locals.authUser as StoredUser;
+  const code = normalizeCode(req.params.code || '');
+  if (!code) {
+    res.status(400).json({ error: 'INVALID_CODE' });
+    return;
+  }
+  const record = transfers.get(code);
+  if (!record || record.fileDeleted || record.status === 'deleted') {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+  const base = Math.max(Date.now(), record.expiresAt);
+  record.expiresAt = base + 30 * 60 * 1000;
+  if (record.status === 'expired') {
+    record.status = 'active';
+  }
+  broadcastTransfer(code, {
+    type: 'transfer:updated',
+    transfer: toPublicTransfer(record),
+  });
+  addAudit('admin', 'Extended transfer expiry (+30m)', admin.email, code);
+  res.json({ ok: true, transfer: toPublicTransfer(record) });
+});
+
+app.post('/api/admin/transfers/purge-expired', requireAdmin, (_req, res) => {
+  const admin = res.locals.authUser as StoredUser;
+  let removed = 0;
+  for (const [code, record] of transfers.entries()) {
+    if (isExpired(record) || record.status === 'expired' || record.status === 'deleted') {
+      if (!record.fileDeleted) {
+        safeUnlink(record.storedFileName);
+        record.fileDeleted = true;
+      }
+      transfers.delete(code);
+      roomSockets.delete(code);
+      removed += 1;
+    }
+  }
+  addAudit('admin', `Purged ${removed} expired/deleted transfers`, admin.email);
+  res.json({ ok: true, removed });
+});
+
+app.get('/api/admin/users', requireAdmin, (_req, res) => {
+  const list = Array.from(users.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map(toPublicUser);
+  res.json({ users: list });
+});
+
+app.patch('/api/admin/users/:id', requireAdmin, (req, res) => {
+  const admin = res.locals.authUser as StoredUser;
+  const targetId = req.params.id;
+  const target = users.get(targetId);
+  if (!target) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+
+  const nextRole = req.body?.role;
+  const nextStatus = req.body?.status;
+
+  if (nextRole !== undefined) {
+    if (nextRole !== 'admin' && nextRole !== 'user') {
+      res.status(400).json({ error: 'INVALID_ROLE' });
+      return;
+    }
+    if (target.id === admin.id && nextRole !== 'admin') {
+      res.status(400).json({ error: 'CANNOT_DEMOTE_SELF' });
+      return;
+    }
+    target.role = nextRole;
+    addAudit('admin', `Changed role to ${nextRole}`, admin.email, target.email);
+  }
+
+  if (nextStatus !== undefined) {
+    if (nextStatus !== 'active' && nextStatus !== 'suspended') {
+      res.status(400).json({ error: 'INVALID_STATUS' });
+      return;
+    }
+    if (target.id === admin.id && nextStatus === 'suspended') {
+      res.status(400).json({ error: 'CANNOT_SUSPEND_SELF' });
+      return;
+    }
+    target.status = nextStatus;
+    if (nextStatus === 'suspended') {
+      revokeUserSessions(target.id);
+    }
+    addAudit('admin', `Set account status to ${nextStatus}`, admin.email, target.email);
+  }
+
+  saveStateToDisk();
+  res.json({ user: toPublicUser(target) });
+});
+
+app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
+  const admin = res.locals.authUser as StoredUser;
+  const targetId = req.params.id;
+  const target = users.get(targetId);
+  if (!target) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+  if (target.id === admin.id) {
+    res.status(400).json({ error: 'CANNOT_DELETE_SELF' });
+    return;
+  }
+  revokeUserSessions(target.id);
+  users.delete(target.id);
+  addAudit('admin', 'Deleted user account', admin.email, target.email);
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/settings', requireAdmin, (_req, res) => {
+  res.json({ settings });
+});
+
+app.patch('/api/admin/settings', requireAdmin, (req, res) => {
+  const admin = res.locals.authUser as StoredUser;
+  const body = req.body || {};
+
+  if (body.maxFileSizeMb !== undefined) {
+    const allowed = new Set([10, 25, 50, 100]);
+    const val = Number(body.maxFileSizeMb);
+    if (allowed.has(val)) settings.maxFileSizeMb = val;
+  }
+  if (body.defaultTtlMinutes !== undefined) {
+    const val = Number(body.defaultTtlMinutes);
+    if (val === 15 || val === 30 || val === 60) settings.defaultTtlMinutes = val;
+  }
+  if (typeof body.allowPublicUploads === 'boolean') {
+    settings.allowPublicUploads = body.allowPublicUploads;
+  }
+  if (typeof body.requireAuthForUpload === 'boolean') {
+    settings.requireAuthForUpload = body.requireAuthForUpload;
+  }
+  if (typeof body.allowGuestDemo === 'boolean') {
+    settings.allowGuestDemo = body.allowGuestDemo;
+  }
+  if (typeof body.maintenanceNotice === 'string') {
+    settings.maintenanceNotice = sanitizeText(body.maintenanceNotice, '', 160);
+  }
+
+  addAudit('system', 'Updated system settings', admin.email);
+  res.json({ settings });
+});
+
+app.get('/api/admin/audit', requireAdmin, (_req, res) => {
+  res.json({ logs: [...auditLogs].reverse() });
+});
+
+// ---------------------------------------------------------------------------
+// TRANSFER ROUTES (respects live admin settings)
+// ---------------------------------------------------------------------------
+
+app.post('/api/transfers', (req: Request, res: Response) => {
+  const auth = getAuthenticatedUser(req);
+
+  if (!settings.allowPublicUploads && auth?.user.role !== 'admin') {
+    res.status(403).json({ error: 'UPLOADS_PAUSED' });
+    return;
+  }
+  if (settings.requireAuthForUpload && !auth) {
+    res.status(401).json({ error: 'AUTH_REQUIRED_FOR_UPLOAD' });
+    return;
+  }
+
+  upload.single('file')(req, res, (err: unknown) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'FILE_TOO_LARGE', maxMb: settings.maxFileSizeMb });
+        return;
+      }
+      res.status(400).json({ error: 'UPLOAD_ERROR' });
+      return;
+    }
+    if (err) {
+      res.status(500).json({ error: 'UPLOAD_FAILED' });
+      return;
+    }
+
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'NO_FILE' });
+      return;
+    }
+
+    const maxBytes = settings.maxFileSizeMb * 1024 * 1024;
+    if (file.size > maxBytes) {
+      safeUnlink(file.filename);
+      res.status(413).json({ error: 'FILE_TOO_LARGE', maxMb: settings.maxFileSizeMb });
+      return;
+    }
+
+    let originalName = file.originalname || 'file';
+    try {
+      const latin1Buf = Buffer.from(originalName, 'latin1');
+      const utf8Decoded = latin1Buf.toString('utf8');
+      if (!utf8Decoded.includes('\uFFFD')) {
+        originalName = utf8Decoded;
+      }
+    } catch {
+      // Keep originalName
+    }
+
+    const ttlRaw = Number(req.body?.ttlMinutes);
+    const allowedTtls = new Set([15, 30, 60]);
+    const ttlMinutes = allowedTtls.has(ttlRaw) ? ttlRaw : settings.defaultTtlMinutes;
+    const oneTime = req.body?.oneTime === 'true' || req.body?.oneTime === '1';
+    const senderDevice = sanitizeText(req.body?.senderDevice, 'Unknown device', 48);
+    const mimeType =
+      typeof file.mimetype === 'string' && file.mimetype.length > 0 && file.mimetype.length <= 120
+        ? file.mimetype.toLowerCase()
+        : 'application/octet-stream';
+
+    const now = Date.now();
+    const code = generateCode();
+    const deleteToken = crypto.randomBytes(24).toString('base64url');
+    const record: StoredTransfer = {
+      code,
+      fileName: sanitizeDisplayFileName(originalName),
+      mimeType,
+      size: file.size,
+      storedFileName: file.filename,
+      createdAt: now,
+      expiresAt: now + ttlMinutes * 60 * 1000,
+      oneTime,
+      senderDevice,
+      ownerUserId: auth?.user.id,
+      deleteToken,
+      status: 'active',
+      downloadCount: 0,
+      scanCount: 0,
+      events: [],
+      fileDeleted: false,
+    };
+
+    if (auth?.user) {
+      auth.user.transfersCount += 1;
+      saveStateToDisk();
+    }
+
+    pushEvent(record, 'created', senderDevice);
+    transfers.set(code, record);
+    addAudit(
+      'transfer',
+      'File uploaded',
+      auth?.user.email || senderDevice,
+      `${code} (${record.fileName})`,
+    );
+
+    res.status(201).json({
+      transfer: toPublicTransfer(record),
+      deleteToken,
+    });
+  });
+});
+
+app.get('/api/transfers/:code', (req: Request, res: Response) => {
+  const code = normalizeCode(req.params.code || '');
+  if (!code) {
+    res.status(400).json({ error: 'INVALID_CODE' });
+    return;
+  }
+
+  const record = transfers.get(code);
+  if (!record) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+
+  if (isExpired(record) && record.status !== 'expired' && record.status !== 'deleted') {
+    expireRecord(record);
+  }
+
+  const notifyScan = req.query.notify === '1';
+  if (notifyScan && !record.fileDeleted && record.status !== 'expired' && record.status !== 'deleted') {
+    const device = sanitizeText(req.query.device, 'Unknown device', 48);
+    record.scanCount += 1;
+    record.lastReceiverDevice = device;
+    if (record.status === 'active') {
+      record.status = 'scanned';
+    }
+    pushEvent(record, 'scanned', device);
+    broadcastTransfer(code, {
+      type: 'transfer:updated',
+      transfer: toPublicTransfer(record),
+    });
+    addAudit('transfer', 'QR scanned', device, code);
+  }
+
+  res.json({ transfer: toPublicTransfer(record) });
+});
+
 app.get('/api/transfers/:code/preview', (req: Request, res: Response) => {
   const code = normalizeCode(req.params.code || '');
   if (!code) {
@@ -436,7 +1163,6 @@ app.get('/api/transfers/:code/preview', (req: Request, res: Response) => {
   stream.pipe(res);
 });
 
-// Stream file download with live WebSocket status events
 app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
   const code = normalizeCode(req.params.code || '');
   if (!code) {
@@ -467,7 +1193,7 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
     return;
   }
 
-  const device = sanitizeDeviceLabel(req.query.device);
+  const device = sanitizeText(req.query.device, 'Unknown device', 48);
   record.lastReceiverDevice = device;
   record.status = 'downloading';
   pushEvent(record, 'downloading', device);
@@ -501,6 +1227,7 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
       type: 'transfer:updated',
       transfer: toPublicTransfer(record),
     });
+    addAudit('transfer', 'File downloaded', device, `${code} (${record.fileName})`);
 
     if (record.oneTime && !record.fileDeleted && !record.oneTimeCleanupTimer) {
       record.oneTimeCleanupTimer = setTimeout(() => {
@@ -534,7 +1261,6 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
   stream.pipe(res);
 });
 
-// Delete a transfer early (requires sender's deleteToken)
 app.delete('/api/transfers/:code', (req: Request, res: Response) => {
   const code = normalizeCode(req.params.code || '');
   if (!code) {
@@ -549,12 +1275,7 @@ app.delete('/api/transfers/:code', (req: Request, res: Response) => {
   }
 
   const provided = req.header('X-Delete-Token') || '';
-  const expectedBuf = Buffer.from(record.deleteToken);
-  const providedBuf = Buffer.from(provided);
-  if (
-    expectedBuf.length !== providedBuf.length ||
-    !crypto.timingSafeEqual(expectedBuf, providedBuf)
-  ) {
+  if (!safeCompareStrings(provided, record.deleteToken)) {
     res.status(403).json({ error: 'FORBIDDEN' });
     return;
   }
@@ -575,11 +1296,11 @@ app.delete('/api/transfers/:code', (req: Request, res: Response) => {
     type: 'transfer:updated',
     transfer: toPublicTransfer(record),
   });
+  addAudit('transfer', 'Sender deleted transfer', record.senderDevice, code);
 
   res.json({ ok: true, transfer: toPublicTransfer(record) });
 });
 
-// Fallback JSON error handler for /api
 app.use('/api', (_err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: 'SERVER_ERROR' });
 });
@@ -587,14 +1308,12 @@ app.use('/api', (_err: unknown, _req: Request, res: Response, _next: NextFunctio
 async function startServer() {
   const httpServer = http.createServer(app);
 
-  // Real-time WebSocket server on /ws for live transfer status updates
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
   const aliveMap = new WeakMap<WebSocket, boolean>();
   const socketRoomMap = new WeakMap<WebSocket, string>();
 
   wss.on('connection', (ws) => {
     aliveMap.set(ws, true);
-
     ws.on('pong', () => {
       aliveMap.set(ws, true);
     });
@@ -618,7 +1337,6 @@ async function startServer() {
         const code = normalizeCode(msg.code);
         if (!code) return;
 
-        // Leave previous room if any
         const prevRoom = socketRoomMap.get(ws);
         if (prevRoom && prevRoom !== code) {
           const prevSet = roomSockets.get(prevRoom);

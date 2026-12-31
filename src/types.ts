@@ -1,6 +1,6 @@
 export type Language = 'ur' | 'en';
 export type ThemeMode = 'light' | 'dark';
-export type ActiveTab = 'home' | 'send' | 'scan' | 'history';
+export type ActiveTab = 'home' | 'send' | 'scan' | 'history' | 'auth' | 'admin';
 
 export type TransferStatus = 'active' | 'scanned' | 'downloading' | 'completed' | 'deleted' | 'expired';
 
@@ -45,6 +45,56 @@ export interface HistoryItem {
   status: 'completed' | 'active' | 'expired' | 'deleted';
   deleteToken?: string;
   expiresAt?: number;
+}
+
+export type UserRole = 'admin' | 'user' | 'guest';
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  role: UserRole;
+  status: 'active' | 'suspended';
+  createdAt: number;
+  lastLoginAt: number;
+  transfersCount: number;
+}
+
+export interface SystemSettings {
+  maxFileSizeMb: number;
+  defaultTtlMinutes: 15 | 30 | 60;
+  allowPublicUploads: boolean;
+  requireAuthForUpload: boolean;
+  allowGuestDemo: boolean;
+  maintenanceNotice: string;
+}
+
+export interface AuthPublicStatus {
+  adminConfigured: boolean;
+  settings: SystemSettings;
+}
+
+export interface AdminOverview {
+  totalTransfers: number;
+  activeTransfers: number;
+  completedTransfers: number;
+  totalDownloads: number;
+  totalScans: number;
+  activeStorageBytes: number;
+  totalUsers: number;
+  activeUsers: number;
+  activeSessions: number;
+  typeBreakdown: { label: string; count: number; bytes: number }[];
+  settings: SystemSettings;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: number;
+  category: 'auth' | 'transfer' | 'admin' | 'system';
+  action: string;
+  actor: string;
+  target?: string;
 }
 
 export type WSServerMessage =

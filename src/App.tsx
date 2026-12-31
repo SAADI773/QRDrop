@@ -9,12 +9,15 @@ import {
   Moon,
   QrCode,
   ScanLine,
+  Shield,
   Sun,
   Upload,
+  User,
 } from 'lucide-react';
 import { COPY } from './lib/i18n.ts';
 import { extractTransferCode, formatBytes, formatRelativeTime } from './lib/format.ts';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { FileTypeIcon } from './components/FileTypeIcon.tsx';
 import { BootMatrixLoader } from './components/MatrixLoader.tsx';
@@ -22,8 +25,17 @@ import { LandingPage } from './components/LandingPage.tsx';
 import { SendView } from './components/SendView.tsx';
 import { ScanView } from './components/ScanView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
-import { usePWAInstall } from './hooks/usePWAInstall.ts';
-import type { ActiveTab, HistoryItem, Language, ThemeMode, TransferInfo } from './types.ts';
+import { AuthView } from './components/AuthView.tsx';
+import { AdminPanel } from './components/AdminPanel.tsx';
+import type {
+  ActiveTab,
+  AuthPublicStatus,
+  AuthUser,
+  HistoryItem,
+  Language,
+  ThemeMode,
+  TransferInfo,
+} from './types.ts';
 
 const STORAGE_KEYS = {
   lang: 'qrdrop_lang_v2',
@@ -80,7 +92,11 @@ export default function App() {
   const [lang, setLang] = useState<Language>(readInitialLang);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [history, setHistory] = useState<HistoryItem[]>(readInitialHistory);
-  const { isInstallable, isIOS, isInstalled } = usePWAInstall();
+
+  // Auth state held strictly in memory (never written to localStorage/sessionStorage)
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthPublicStatus | null>(null);
 
   const [pendingReceiveCode, setPendingReceiveCode] = useState<string | null>(() =>
     readReceiveParamFromUrl(),
@@ -88,14 +104,29 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
     readReceiveParamFromUrl() ? 'scan' : 'home',
   );
-
-  // Show the unique QR Matrix bootloader on initial app visit (skip when jumping in from a scanned QR link)
   const [showBoot, setShowBoot] = useState<boolean>(() => !readReceiveParamFromUrl());
 
   const [activeTransfer, setActiveTransfer] = useState<TransferInfo | null>(null);
   const [activeDeleteToken, setActiveDeleteToken] = useState<string | null>(null);
 
   const t = COPY[lang];
+  const isUr = lang === 'ur';
+
+  const fetchAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status');
+      if (res.ok) {
+        const data = (await res.json()) as AuthPublicStatus;
+        setAuthStatus(data);
+      }
+    } catch {
+      // Ignore transient error
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchAuthStatus();
+  }, [fetchAuthStatus]);
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -204,6 +235,22 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
+  const handleAuthSuccess = useCallback((user: AuthUser, token: string) => {
+    setAuthUser(user);
+    setAuthToken(token);
+    if (user.role === 'admin') {
+      setActiveTab('admin');
+    } else {
+      setActiveTab('send');
+    }
+  }, []);
+
+  const handleLogout = useCallback(() => {
+    setAuthUser(null);
+    setAuthToken(null);
+    setActiveTab((prev) => (prev === 'admin' ? 'auth' : prev));
+  }, []);
+
   const handleReplayBoot = useCallback(() => {
     window.scrollTo({ top: 0 });
     setShowBoot(true);
@@ -214,12 +261,22 @@ export default function App() {
   }, []);
 
   const recentSidebarItems = history.slice(0, 4);
-  const hasInstallButton = !isInstalled && (isInstallable || isIOS);
+
+  const desktopNavItems: { id: ActiveTab; label: string }[] = [
+    { id: 'home', label: t.navHome },
+    { id: 'send', label: t.navSend },
+    { id: 'scan', label: t.navScan },
+    { id: 'history', label: t.navHistory },
+    authUser?.role === 'admin'
+      ? { id: 'admin', label: isUr ? 'ایڈمن' : 'Admin' }
+      : { id: 'auth', label: authUser ? authUser.name.split(' ')[0] : isUr ? 'اکاؤنٹ' : 'Sign in' },
+  ];
+
+  const announcement = authStatus?.settings.maintenanceNotice?.trim();
 
   return (
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#0B0F17] text-[#0F172A] dark:text-[#F1F5F9] transition-colors">
-        {/* Unique QR Matrix Bootloader Overlay */}
         <BootMatrixLoader
           visible={showBoot}
           onComplete={handleBootComplete}
@@ -246,12 +303,7 @@ export default function App() {
 
             {/* Zone 2: Desktop primary nav links */}
             <nav className="hidden lg:flex items-center gap-7 text-sm font-medium">
-              {([
-                { id: 'home', label: t.navHome },
-                { id: 'send', label: t.navSend },
-                { id: 'scan', label: t.navScan },
-                { id: 'history', label: t.navHistory },
-              ] as const).map((item) => {
+              {desktopNavItems.map((item) => {
                 const active = activeTab === item.id;
                 return (
                   <button
@@ -277,39 +329,45 @@ export default function App() {
               })}
             </nav>
 
-            {/* Zone 3: Single primary action */}
+            {/* Zone 3: Always-visible Install App action (hides once running standalone) */}
             <div className="flex items-center gap-2 shrink-0">
-              {hasInstallButton ? (
-                <PWAInstallButton t={t} />
-              ) : activeTab === 'home' ? (
-                <button
-                  type="button"
-                  onClick={() => handleNavigate('send')}
-                  className="inline-flex min-h-[40px] items-center gap-2 whitespace-nowrap shrink-0 rounded-xl bg-[#1D4ED8] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1E40AF] active:scale-[0.98]"
-                >
-                  <span>{t.navSend}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleReplayBoot}
-                  className="inline-flex min-h-[40px] items-center whitespace-nowrap shrink-0 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] px-3.5 py-2 text-xs font-semibold text-[#334155] dark:text-[#CBD5E1] transition-colors hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
-                >
-                  {t.replayIntro}
-                </button>
-              )}
+              <PWAInstallButton t={t} lang={lang} />
             </div>
           </div>
         </header>
 
-        {/* Main Content Canvas */}
-        <main className="mx-auto max-w-6xl px-4 sm:px-6 pt-4 sm:pt-6 pb-24 lg:pb-12">
-          {/* Compact workspace utility row (Language & Theme toggles) */}
-          <div className="mb-5 flex items-center justify-between gap-4">
+        <main className="mx-auto max-w-6xl px-4 sm:px-6 pt-4 sm:pt-6 pb-36 lg:pb-16">
+          {/* Admin-configured announcement banner */}
+          {announcement && (
+            <div
+              role="status"
+              className="mb-4 rounded-2xl border border-[#FCD34D]/60 dark:border-[#78350F] bg-[#FEF3C7]/70 dark:bg-[#78350F]/25 px-4 py-2.5 text-xs font-medium text-[#92400E] dark:text-[#FCD34D]"
+            >
+              {announcement}
+            </div>
+          )}
+
+          {/* Compact workspace utility row (Language, Account shortcut, Theme toggle) */}
+          <div className="mb-5 flex items-center justify-between gap-3">
             <p className="text-xs sm:text-sm text-[#5B6678] dark:text-[#94A3B8] truncate">
               {t.tagline}
             </p>
             <div className="flex items-center gap-2 shrink-0">
+              {authUser && (
+                <button
+                  type="button"
+                  onClick={() => handleNavigate('auth')}
+                  className="hidden sm:inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] bg-white dark:bg-[#131926] px-3 py-1.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B] whitespace-nowrap"
+                >
+                  {authUser.role === 'admin' ? (
+                    <Shield className="h-3.5 w-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                  ) : (
+                    <User className="h-3.5 w-3.5" />
+                  )}
+                  <span className="max-w-[110px] truncate">{authUser.name}</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setLang((prev) => (prev === 'ur' ? 'en' : 'ur'))}
@@ -347,6 +405,41 @@ export default function App() {
                   onToggleLang={() => setLang((prev) => (prev === 'ur' ? 'en' : 'ur'))}
                 />
               </motion.div>
+            ) : activeTab === 'admin' && authUser?.role === 'admin' && authToken ? (
+              <motion.div
+                key="tab-admin"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              >
+                <AdminPanel
+                  lang={lang}
+                  currentUser={authUser}
+                  authToken={authToken}
+                  onSettingsChanged={fetchAuthStatus}
+                />
+              </motion.div>
+            ) : activeTab === 'auth' || (activeTab === 'admin' && authUser?.role !== 'admin') ? (
+              <motion.div
+                key="tab-auth"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+                className="max-w-xl mx-auto"
+              >
+                <AuthView
+                  lang={lang}
+                  user={authUser}
+                  authStatus={authStatus}
+                  authToken={authToken}
+                  onAuthSuccess={handleAuthSuccess}
+                  onLogout={handleLogout}
+                  onOpenAdmin={() => handleNavigate('admin')}
+                  onRefreshStatus={fetchAuthStatus}
+                />
+              </motion.div>
             ) : (
               <motion.div
                 key={`tab-${activeTab}`}
@@ -356,7 +449,6 @@ export default function App() {
                 transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
                 className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_340px] gap-6 items-start"
               >
-                {/* Primary Workspace Column */}
                 <div className="min-w-0">
                   {activeTab === 'send' && (
                     <SendView
@@ -364,10 +456,13 @@ export default function App() {
                       lang={lang}
                       activeTransfer={activeTransfer}
                       activeDeleteToken={activeDeleteToken}
+                      authToken={authToken}
+                      systemSettings={authStatus?.settings ?? null}
                       onTransferCreated={handleTransferCreated}
                       onTransferUpdated={handleTransferUpdated}
                       onClearActive={handleClearActive}
                       onRecordHistory={handleRecordHistory}
+                      onOpenAuth={() => handleNavigate('auth')}
                     />
                   )}
 
@@ -391,7 +486,6 @@ export default function App() {
                   )}
                 </div>
 
-                {/* Desktop / Tablet Secondary Column */}
                 <aside className="hidden lg:flex flex-col gap-5 sticky top-[88px]">
                   <div className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-6">
                     <h2 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
@@ -477,13 +571,16 @@ export default function App() {
           aria-label="Primary"
           className="fixed bottom-0 left-0 right-0 z-40 lg:hidden border-t border-[#E4E7EC] dark:border-[#1E293B] bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-md pb-safe"
         >
-          <div className="grid grid-cols-4 h-[62px] items-center">
+          <div className="grid grid-cols-5 h-[62px] items-center">
             {([
               { id: 'home', label: t.navHome, icon: Home },
               { id: 'send', label: t.navSend, icon: Upload },
               { id: 'scan', label: t.navScan, icon: ScanLine },
               { id: 'history', label: t.navHistory, icon: History },
-            ] as const).map((tab) => {
+              authUser?.role === 'admin'
+                ? { id: 'admin', label: isUr ? 'ایڈمن' : 'Admin', icon: Shield }
+                : { id: 'auth', label: isUr ? 'اکاؤنٹ' : 'Account', icon: User },
+            ] as { id: ActiveTab; label: string; icon: typeof Home }[]).map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
               return (
@@ -497,8 +594,8 @@ export default function App() {
                       : 'text-[#5B6678] dark:text-[#94A3B8]'
                   }`}
                 >
-                  <Icon className="h-[20px] w-[20px]" strokeWidth={active ? 2.4 : 1.9} />
-                  <span className="text-[11px] font-semibold leading-none whitespace-nowrap">
+                  <Icon className="h-[19px] w-[19px]" strokeWidth={active ? 2.4 : 1.9} />
+                  <span className="text-[10px] font-semibold leading-none whitespace-nowrap">
                     {tab.label}
                   </span>
                 </button>
@@ -507,6 +604,7 @@ export default function App() {
           </div>
         </nav>
 
+        <InstallAppBanner lang={lang} />
         <OfflineIndicator t={t} />
       </div>
     </MotionConfig>
