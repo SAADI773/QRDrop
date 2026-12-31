@@ -3,11 +3,47 @@ import type { Language } from '../types.ts';
 export interface Copy {
   appName: string;
   tagline: string;
+  navHome: string;
   navSend: string;
   navScan: string;
   navHistory: string;
   installApp: string;
   installIOS: string;
+  // Bootloader
+  bootCalibrating: string;
+  bootReady: string;
+  bootSkip: string;
+  // Landing page
+  heroHeadline: string;
+  heroSubheadline: string;
+  heroPrimaryCta: string;
+  heroSecondaryCta: string;
+  heroSpecLine: string;
+  demoSenderLabel: string;
+  demoReceiverLabel: string;
+  demoPdfName: string;
+  demoTransferred: string;
+  demoTriggerLabel: string;
+  photoShowcaseCaption: string;
+  specMaxSizeLabel: string;
+  specExpiryLabel: string;
+  specAccountsLabel: string;
+  specSyncLabel: string;
+  bentoTitle: string;
+  bentoSubtitle: string;
+  cap1Title: string;
+  cap1Desc: string;
+  cap1Replay: string;
+  cap2Title: string;
+  cap2Desc: string;
+  cap3Title: string;
+  cap3Desc: string;
+  cap4Title: string;
+  cap4Desc: string;
+  ctaHeading: string;
+  ctaSubheading: string;
+  replayIntro: string;
+  footerPrivacy: string;
   iosTitle: string;
   iosStep1: string;
   iosStep2: string;
@@ -123,11 +159,45 @@ export const COPY: Record<Language, Copy> = {
   ur: {
     appName: 'کیو آر ڈراپ',
     tagline: 'کیو آر کوڈ سے ایک موبائل سے دوسرے موبائل میں فوری فائل منتقلی',
+    navHome: 'ہوم',
     navSend: 'بھیجیں',
     navScan: 'سکین کریں',
     navHistory: 'ہسٹری',
     installApp: 'ایپ انسٹال',
     installIOS: 'آئی فون ایپ',
+    bootCalibrating: 'میٹرکس کی تیاری جاری ہے',
+    bootReady: 'تیار ہے',
+    bootSkip: 'چھوڑیں',
+    heroHeadline: 'ایک موبائل سے دوسرے موبائل میں فائلیں کیو آر کوڈ سے بھیجیں۔',
+    heroSubheadline: 'پی ڈی ایف، تصویر یا کوئی بھی فائل اپلوڈ کریں۔ دوسرے فون سے کیمرہ یا اسی ایپ سے سکین کریں اور فائل فوراً محفوظ کریں۔',
+    heroPrimaryCta: 'فائل بھیجنا شروع کریں',
+    heroSecondaryCta: 'کیو آر سکین کریں',
+    heroSpecLine: '50 MB تک · پی ڈی ایف اور تمام فائلیں · خودکار معیاد ختم',
+    demoSenderLabel: 'بھیجنے والا فون',
+    demoReceiverLabel: 'وصول کرنے والا فون',
+    demoPdfName: 'Invoice_2026.pdf',
+    demoTransferred: 'فائل محفوظ ہو گئی',
+    demoTriggerLabel: 'دوبارہ دیکھیں',
+    photoShowcaseCaption: 'کوئی اکاؤنٹ، کیبل یا اضافی ایپ نہیں — بس کیو آر کوڈ سکین کریں اور فائل چند سیکنڈ میں دوسرے موبائل پر منتقل کریں۔',
+    specMaxSizeLabel: 'زیادہ سے زیادہ فائل سائز',
+    specExpiryLabel: 'خودکار حذف ہونے کی معیاد',
+    specAccountsLabel: 'اکاؤنٹ یا لاگ ان درکار',
+    specSyncLabel: 'دونوں فونوں پر لائیو سٹیٹس',
+    bentoTitle: 'تیز، سادہ اور محفوظ فائل منتقلی',
+    bentoSubtitle: 'ہر مرحلہ واضح فیڈبیک اور خودکار رازداری کے ساتھ بنایا گیا ہے۔',
+    cap1Title: '01. منفرد کیو آر میٹرکس لوڈر',
+    cap1Desc: 'اپلوڈ اور ڈاؤنلوڈ کے دوران اصل بائٹ پراگریس کے ساتھ کیو آر میٹرکس کا ہر خانہ لائیو بھرتا ہے۔ سلائیڈر گھما کر دیکھیں۔',
+    cap1Replay: 'لوڈر چلائیں',
+    cap2Title: '02. لائیو ترسیل کی رسید',
+    cap2Desc: 'اپلوڈ ہوتے ہی جب دوسرا موبائل سکین اور ڈاؤنلوڈ کرتا ہے تو آپ کے فون پر اسی وقت سٹیٹس بدل جاتا ہے۔',
+    cap3Title: '03. خودکار معیاد اور رازداری',
+    cap3Desc: 'فائلیں عارضی طور پر محفوظ رہتی ہیں اور مقررہ وقت یا ایک بار ڈاؤنلوڈ کے بعد حذف ہو جاتی ہیں۔',
+    cap4Title: '04. کسی بھی دو موبائلوں میں کام کرے',
+    cap4Desc: 'اینڈرائیڈ، آئی فون یا کمپیوٹر — بلٹ ان سکینر، فون کیمرے یا 6 حروف والے کوڈ سے فوراً فائل کھولیں۔',
+    ctaHeading: 'فائل بھیجنے کے لیے تیار ہیں؟',
+    ctaSubheading: 'ابھی پہلی پی ڈی ایف اپلوڈ کریں اور کیو آر کوڈ کے ذریعے دوسرے موبائل میں منتقل کریں۔',
+    replayIntro: 'انٹرو دوبارہ دیکھیں',
+    footerPrivacy: 'فائلیں معیاد ختم ہونے پر خودکار حذف ہو جاتی ہیں',
     iosTitle: 'آئی فون پر انسٹال کریں',
     iosStep1: 'سفاری کے نیچے شیئر بٹن پر ٹیپ کریں۔',
     iosStep2: 'نیچے سکرول کر کے Add to Home Screen منتخب کریں۔',
@@ -241,11 +311,45 @@ export const COPY: Record<Language, Copy> = {
   en: {
     appName: 'QR Drop',
     tagline: 'Instant phone-to-phone file transfer via QR code',
+    navHome: 'Home',
     navSend: 'Send',
     navScan: 'Scan',
     navHistory: 'History',
     installApp: 'Install App',
     installIOS: 'iOS App',
+    bootCalibrating: 'Calibrating QR matrix',
+    bootReady: 'Ready to transfer',
+    bootSkip: 'Skip',
+    heroHeadline: 'Move files from one phone to another with a single scan.',
+    heroSubheadline: 'Upload a PDF, image, or document to generate a live QR code. Scan it from the second phone to save the file directly in real time.',
+    heroPrimaryCta: 'Start Sending Files',
+    heroSecondaryCta: 'Scan a QR Code',
+    heroSpecLine: 'Up to 50 MB · PDF & any file · Auto-expiring transfers',
+    demoSenderLabel: 'Sender phone',
+    demoReceiverLabel: 'Receiver phone',
+    demoPdfName: 'Invoice_2026.pdf',
+    demoTransferred: 'Saved on device',
+    demoTriggerLabel: 'Replay beam',
+    photoShowcaseCaption: 'No accounts, no cables, and no email attachments. Point one phone at the QR code and the transfer finishes directly in the browser.',
+    specMaxSizeLabel: 'Max file size',
+    specExpiryLabel: 'Auto-expiry options',
+    specAccountsLabel: 'Accounts required',
+    specSyncLabel: 'Real-time status sync',
+    bentoTitle: 'Built for quick handoffs between two phones',
+    bentoSubtitle: 'Every upload and download displays clear visual feedback and removes itself automatically after expiry.',
+    cap1Title: '01. Live QR matrix loader',
+    cap1Desc: 'Uploads and downloads assemble a real geometric QR matrix cell by cell as bytes move across. Drag the slider or press play to preview it.',
+    cap1Replay: 'Run loader',
+    cap2Title: '02. Live delivery receipt',
+    cap2Desc: 'Watch the sender screen update automatically the moment the other phone scans the code and completes the download.',
+    cap3Title: '03. Auto-expiring privacy',
+    cap3Desc: 'Pick a 15, 30, or 60 minute timer or enable one-time transfer to remove the file immediately after the first save.',
+    cap4Title: '04. Works on any phone pair',
+    cap4Desc: 'Android, iPhone, or desktop. Scan with the built-in camera reader, your phone camera app, or enter the 6-character pairing code.',
+    ctaHeading: 'Ready to move your first file?',
+    ctaSubheading: 'Upload a PDF or photo and scan the generated QR code from your other phone.',
+    replayIntro: 'Replay intro',
+    footerPrivacy: 'Temporary transfers delete automatically',
     iosTitle: 'Install on iPhone',
     iosStep1: 'Tap the Share button in the Safari toolbar.',
     iosStep2: 'Scroll down and choose Add to Home Screen.',

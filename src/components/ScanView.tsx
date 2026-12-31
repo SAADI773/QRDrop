@@ -27,6 +27,7 @@ import {
 } from '../lib/format.ts';
 import { useTransferSocket } from '../hooks/useTransferSocket.ts';
 import { FileTypeIcon } from './FileTypeIcon.tsx';
+import { MatrixTransferLoader } from './MatrixLoader.tsx';
 import type { HistoryItem, TransferInfo } from '../types.ts';
 
 interface Props {
@@ -472,27 +473,30 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
           </div>
         )}
 
-        {/* Download progress */}
+        {/* Matrix download progress */}
         {downloading && (
-          <div className="mt-5 space-y-2">
-            <div className="flex items-center justify-between text-xs text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
-              <span>{t.downloadingFile}</span>
-              <span>
-                {downloadProgress}% · {formatBytes(downloadedBytes)} / {formatBytes(incoming.size)}
-              </span>
-            </div>
-            <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]">
-              <div
-                className="h-full rounded-full bg-[#1D4ED8] transition-all duration-150"
-                style={{ width: `${downloadProgress}%` }}
-              />
+          <div className="mt-5 flex flex-col sm:flex-row items-center gap-5 rounded-2xl bg-[#F8FAFC] dark:bg-[#0B0F17] p-4 border border-[#EEF0F4] dark:border-[#1E293B]">
+            <MatrixTransferLoader progress={downloadProgress} complete={false} size="sm" />
+            <div className="w-full flex-1 space-y-2">
+              <div className="flex items-center justify-between text-xs font-medium text-[#0F172A] dark:text-[#F1F5F9] tabular-nums">
+                <span>{t.downloadingFile}</span>
+                <span>
+                  {downloadProgress}% · {formatBytes(downloadedBytes)} / {formatBytes(incoming.size)}
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]">
+                <div
+                  className="h-full rounded-full bg-[#1D4ED8] transition-all duration-150"
+                  style={{ width: `${downloadProgress}%` }}
+                />
+              </div>
             </div>
           </div>
         )}
 
         {downloadDone && (
-          <div className="mt-5 flex items-center gap-2.5 rounded-xl bg-[#D1FAE5] dark:bg-[#064E3B]/40 px-4 py-3 text-sm font-semibold text-[#065F46] dark:text-[#6EE7B7]">
-            <Check className="h-5 w-5 shrink-0" />
+          <div className="mt-5 flex items-center gap-4 rounded-2xl bg-[#D1FAE5]/70 dark:bg-[#064E3B]/40 px-4 py-3.5 text-sm font-semibold text-[#065F46] dark:text-[#6EE7B7]">
+            <MatrixTransferLoader progress={100} complete size="sm" tone="auto" />
             <span>{t.savedSuccess}</span>
           </div>
         )}

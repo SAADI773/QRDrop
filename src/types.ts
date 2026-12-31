@@ -1,6 +1,6 @@
 export type Language = 'ur' | 'en';
 export type ThemeMode = 'light' | 'dark';
-export type ActiveTab = 'send' | 'scan' | 'history';
+export type ActiveTab = 'home' | 'send' | 'scan' | 'history';
 
 export type TransferStatus = 'active' | 'scanned' | 'downloading' | 'completed' | 'deleted' | 'expired';
 

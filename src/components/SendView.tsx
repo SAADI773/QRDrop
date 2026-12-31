@@ -27,6 +27,7 @@ import {
 } from '../lib/format.ts';
 import { useTransferSocket } from '../hooks/useTransferSocket.ts';
 import { FileTypeIcon } from './FileTypeIcon.tsx';
+import { MatrixTransferLoader } from './MatrixLoader.tsx';
 import type { HistoryItem, Language, TransferInfo, UploadResponse } from '../types.ts';
 
 const MAX_SIZE_BYTES = 50 * 1024 * 1024;
@@ -545,9 +546,9 @@ export function SendView({
           }`}
         >
           {uploading ? (
-            <div className="w-full max-w-sm space-y-4">
-              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#1D4ED8]/10 text-[#1D4ED8] dark:bg-[#3B82F6]/20 dark:text-[#93C5FD]">
-                <Loader2 className="h-7 w-7 animate-spin" />
+            <div className="w-full max-w-sm space-y-5">
+              <div className="flex justify-center">
+                <MatrixTransferLoader progress={uploadProgress} complete={uploadProgress >= 100} size="md" />
               </div>
               <div>
                 <div className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] truncate">
@@ -557,7 +558,7 @@ export function SendView({
                   {t.uploadingLabel} {uploadProgress}% · {formatBytes(uploadedBytes)} / {formatBytes(totalBytes)}
                 </div>
               </div>
-              <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]">
+              <div className="h-2 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]">
                 <div
                   className="h-full rounded-full bg-[#1D4ED8] transition-all duration-150"
                   style={{ width: `${uploadProgress}%` }}
