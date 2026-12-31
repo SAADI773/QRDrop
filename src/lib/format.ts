@@ -56,6 +56,35 @@ export function formatClockTime(timestamp: number): string {
   });
 }
 
+export function formatShortTime(timestamp: number): string {
+  return new Date(timestamp).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+export function formatEta(seconds: number, lang: 'ur' | 'en'): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return lang === 'ur' ? 'چند سیکنڈ' : '<1s';
+  }
+  const s = Math.ceil(seconds);
+  if (s < 60) {
+    return lang === 'ur' ? `${s} سیکنڈ` : `${s}s`;
+  }
+  const mins = Math.floor(s / 60);
+  const rem = s % 60;
+  if (mins < 60) {
+    if (rem === 0 || mins >= 5) {
+      return lang === 'ur' ? `${mins} منٹ` : `${mins} min`;
+    }
+    return lang === 'ur' ? `${mins} منٹ ${rem} سیکنڈ` : `${mins}m ${rem}s`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return lang === 'ur' ? `${hrs} گھنٹہ ${remMins} منٹ` : `${hrs}h ${remMins}m`;
+}
+
 export function getDeviceLabel(): string {
   if (typeof navigator === 'undefined') return 'Device';
   const ua = navigator.userAgent;

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, DragEvent } from 'react';
 import {
+  BellRing,
   Check,
   Clock,
   Copy as CopyIcon,
@@ -16,6 +17,7 @@ import {
   Palette,
   Plus,
   QrCode,
+  Radio,
   Share2,
   Shield,
   ShieldCheck,
@@ -30,6 +32,8 @@ import {
   formatClockTime,
   formatCodeDisplay,
   formatCountdown,
+  formatEta,
+  formatShortTime,
   getDeviceLabel,
   getShortFileExtension,
 } from '../lib/format.ts';
@@ -43,7 +47,22 @@ import {
 } from './StyledQrCode.tsx';
 import type { QrDesignConfig } from './StyledQrCode.tsx';
 import { buildClientZip, encryptFilePayload, isE2EESupported } from '../lib/e2ee.ts';
-import type { HistoryItem, Language, SystemSettings, TransferInfo, UploadResponse } from '../types.ts';
+import {
+  buildAirGapPackage,
+  compressForAirGap,
+  isAirGapSupported,
+} from '../lib/airgap.ts';
+import type { AirGapPackage } from '../lib/airgap.ts';
+import { AirGapSenderCard } from './AirGapQr.tsx';
+import type {
+  HistoryItem,
+  Language,
+  SystemSettings,
+  TransferInfo,
+  TransferProgressPayload,
+  TransferReadReceiptPayload,
+  UploadResponse,
+} from '../types.ts';
 
 interface Props {
   t: Copy;
@@ -91,6 +110,7 @@ export function SendView({
   const maxSizeMb = systemSettings?.maxFileSizeMb ?? 50;
   const maxBytes = maxSizeMb * 1024 * 1024;
   const e2eeSupported = isE2EESupported();
+  const airGapSupported = isAirGapSupported();
 
   const MAX_BUNDLE_FILES = 20;
 
@@ -100,6 +120,16 @@ export function SendView({
   const [isBundlingUpload, setIsBundlingUpload] = useState(false);
   const [encryptingPhase, setEncryptingPhase] = useState(false);
   const [e2eeEnabled, setE2eeEnabled] = useState<boolean>(e2eeSupported);
+  const [airGapEnabled, setAirGapEnabled] = useState(false);
+  const [airGapPkg, setAirGapPkg] = useState<AirGapPackage | null>(null);
+  const [airGapPendingFile, setAirGapPendingFile] = useState<{
+    file: File;
+    originalBytes: number;
+    compressedBytes: number;
+  } | null>(null);
+  const [airGapPin, setAirGapPin] = useState('');
+  const [airGapBuilding, setAirGapBuilding] = useState(false);
+  const [airGapNotice, setAirGapNotice] = useState<string | null>(null);
   const [expiryMode, setExpiryMode] = useState<'one-time' | 10 | 60 | 1440>(
     systemSettings?.defaultTtlMinutes ?? 60,
   );
@@ -113,16 +143,51 @@ export function SendView({
   const [uploadingName, setUploadingName] = useState('');
   const [error, setError] = useState<string | null>(null);
 
+  const [blurProtected, setBlurProtected] = useState(false);
+  const [liveProgress, setLiveProgress] = useState<TransferProgressPayload | null>(null);
+  const [readReceipt, setReadReceipt] = useState<TransferReadReceiptPayload | null>(null);
   const [showQrDesigner, setShowQrDesigner] = useState(false);
   const [copiedKey, setCopiedKey] = useState<'code' | 'link' | 'key' | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [now, setNow] = useState(Date.now());
 
-  // Subscribe to real-time WebSocket updates for the active transfer
+  // Sync live progress & read receipt when active transfer changes or reconnects
+  useEffect(() => {
+    if (!activeTransfer) {
+      setLiveProgress(null);
+      setReadReceipt(null);
+      return;
+    }
+    setLiveProgress(activeTransfer.downloadProgress ?? null);
+    if (activeTransfer.openedAt || activeTransfer.destroyedAt) {
+      setReadReceipt({
+        code: activeTransfer.code,
+        openedAt: activeTransfer.openedAt ?? activeTransfer.destroyedAt ?? activeTransfer.createdAt,
+        destroyedAt: activeTransfer.destroyedAt,
+        device: activeTransfer.lastReceiverDevice,
+        oneTime: activeTransfer.oneTime,
+      });
+    } else {
+      setReadReceipt(null);
+    }
+  }, [activeTransfer?.code, activeTransfer?.openedAt, activeTransfer?.destroyedAt]);
+
+  // Subscribe to real-time WebSocket updates, progress relay, and read receipts
   useTransferSocket({
     code: activeTransfer?.code ?? null,
     onUpdate: (updated) => {
       onTransferUpdated(updated);
+    },
+    onProgress: (progress) => {
+      setLiveProgress(progress);
+    },
+    onReadReceipt: (receipt) => {
+      setReadReceipt((prev) => ({
+        ...prev,
+        ...receipt,
+        openedAt: prev?.openedAt || receipt.openedAt,
+        destroyedAt: receipt.destroyedAt ?? prev?.destroyedAt,
+      }));
     },
   });
 
@@ -169,6 +234,7 @@ export function SendView({
       return;
     }
 
+    setAirGapNotice(null);
     const isMulti = filesToSend.length > 1;
     const useE2EE = e2eeEnabled && e2eeSupported;
     const displayLabel = isMulti
@@ -251,6 +317,7 @@ export function SendView({
     const isOneTimeMode = expiryMode === 'one-time';
     formData.append('oneTime', String(isOneTimeMode));
     formData.append('ttlMinutes', String(isOneTimeMode ? 1440 : expiryMode));
+    formData.append('blurProtected', String(blurProtected));
     formData.append('senderDevice', getDeviceLabel());
     if (pinEnabled) {
       formData.append('pin', pin);
@@ -338,9 +405,53 @@ export function SendView({
     xhr.send(formData);
   };
 
-  const handleIncomingFiles = (fileList: FileList | null) => {
+  const handleStartAirGap = async () => {
+    if (!airGapPendingFile || airGapBuilding) return;
+    const chosenPin = airGapPin.trim();
+    if (!/^\d{4,6}$/.test(chosenPin)) {
+      setError(t.airGapPinRequired);
+      return;
+    }
+    setError(null);
+    setAirGapBuilding(true);
+    try {
+      const pkg = await buildAirGapPackage(airGapPendingFile.file, chosenPin);
+      setAirGapPkg(pkg);
+      setAirGapPendingFile(null);
+      setAirGapPin('');
+    } catch {
+      setError(t.e2eeUnavailable);
+    } finally {
+      setAirGapBuilding(false);
+    }
+  };
+
+  const handleIncomingFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     const picked = Array.from(fileList);
+    setAirGapNotice(null);
+
+    // Zero-Server Air-Gap check when enabled for a single file
+    if (queuedFiles.length === 0 && picked.length === 1 && airGapEnabled && airGapSupported) {
+      try {
+        const result = await compressForAirGap(picked[0]);
+        if (result.fitsLimit) {
+          setError(null);
+          setAirGapPendingFile({
+            file: picked[0],
+            originalBytes: result.originalBytes,
+            compressedBytes: result.compressed.byteLength,
+          });
+          setAirGapPin(pinEnabled && /^\d{4,6}$/.test(pin) ? pin : '');
+          return;
+        }
+        setAirGapNotice(t.airGapFallbackNote);
+      } catch {
+        setAirGapNotice(t.airGapFallbackNote);
+      }
+      uploadFiles(picked);
+      return;
+    }
 
     // Instant 1-tap upload when selecting a single file with an empty queue
     if (queuedFiles.length === 0 && picked.length === 1) {
@@ -431,6 +542,22 @@ export function SendView({
     if (!shareUrl || !activeTransfer) return;
     exportStyledQrPng(shareUrl, qrDesign, `qrdrop-${activeTransfer.code}.png`);
   };
+
+  // Zero-Server Animated QR Active Screen
+  if (airGapPkg) {
+    return (
+      <AirGapSenderCard
+        pkg={airGapPkg}
+        t={t}
+        lang={lang}
+        onClose={() => {
+          setAirGapPkg(null);
+          setAirGapPendingFile(null);
+          setAirGapPin('');
+        }}
+      />
+    );
+  }
 
   // Active QR Transfer Screen
   if (activeTransfer) {
@@ -533,6 +660,15 @@ export function SendView({
                       </span>
                     </>
                   )}
+                  {activeTransfer.blurProtected && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1 font-semibold text-[#7C3AED] dark:text-[#C4B5FD]">
+                        <EyeOff className="h-3 w-3 shrink-0" />
+                        <span>{t.blurProtectBadge}</span>
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -548,6 +684,79 @@ export function SendView({
               <span className="whitespace-nowrap">{statusLabel}</span>
             </div>
           </div>
+
+          {/* Live Read Receipt Notification (opened & destroyed) */}
+          {(readReceipt?.openedAt || activeTransfer.openedAt || activeTransfer.destroyedAt) && (
+            <div
+              role="status"
+              className={`mt-4 flex items-start gap-3 rounded-2xl border px-4 py-3 text-xs sm:text-sm ${
+                readReceipt?.destroyedAt || activeTransfer.destroyedAt
+                  ? 'border-[#FCA5A5]/70 dark:border-[#7F1D1D] bg-[#FEF2F2] dark:bg-[#7F1D1D]/25 text-[#991B1B] dark:text-[#FCA5A5]'
+                  : 'border-[#93C5FD]/70 dark:border-[#1E3A8A] bg-[#EFF6FF] dark:bg-[#1E3A8A]/25 text-[#1E40AF] dark:text-[#93C5FD]'
+              }`}
+            >
+              <BellRing className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0 flex-1 font-medium leading-snug tabular-nums">
+                {readReceipt?.destroyedAt || activeTransfer.destroyedAt ? (
+                  lang === 'ur' ? (
+                    <>
+                      {t.readReceiptDestroyed}{' '}
+                      <span dir="ltr" className="font-mono font-semibold">
+                        ({formatShortTime(readReceipt?.openedAt || activeTransfer.openedAt || activeTransfer.destroyedAt!)} → {formatShortTime(readReceipt?.destroyedAt || activeTransfer.destroyedAt!)})
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      {t.readReceiptOpened}{' '}
+                      <span dir="ltr" className="font-mono font-semibold">
+                        {formatShortTime(readReceipt?.openedAt || activeTransfer.openedAt || activeTransfer.destroyedAt!)}
+                      </span>{' '}
+                      {t.readReceiptDestroyed}
+                    </>
+                  )
+                ) : (
+                  <>
+                    {t.readReceiptOpened}{' '}
+                    <span dir="ltr" className="font-mono font-semibold">
+                      {formatShortTime(readReceipt?.openedAt || activeTransfer.openedAt!)}
+                    </span>
+                    {readReceipt?.device ? ` · ${readReceipt.device}` : ''}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Live Recipient Download Progress Bar with ETA */}
+          {liveProgress && !isDead && activeTransfer.status === 'downloading' && (
+            <div className="mt-4 rounded-2xl border border-[#BFDBFE] dark:border-[#1E3A8A] bg-[#EFF6FF]/70 dark:bg-[#1E3A8A]/20 p-4 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#1E3A8A] dark:text-[#93C5FD] tabular-nums">
+                <span>
+                  {lang === 'ur'
+                    ? `${t.recipientProgressLabel} ${liveProgress.percent}% — ${
+                        liveProgress.etaSeconds > 0
+                          ? `${formatEta(liveProgress.etaSeconds, lang)} ${t.remainingLabel}`
+                          : t.calculatingEta
+                      }`
+                    : `${t.recipientProgressLabel} ${liveProgress.percent}% through — ${
+                        liveProgress.etaSeconds > 0
+                          ? `${formatEta(liveProgress.etaSeconds, lang)} ${t.remainingLabel}`
+                          : t.calculatingEta
+                      }`}
+                </span>
+                <span className="font-mono text-[11px] opacity-85">
+                  {formatBytes(liveProgress.bytesReceived)} / {formatBytes(liveProgress.totalBytes)}
+                  {liveProgress.speedBps > 0 ? ` · ${formatBytes(liveProgress.speedBps)}/s` : ''}
+                </span>
+              </div>
+              <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#DBEAFE] dark:bg-[#1E293B]">
+                <div
+                  className="h-full rounded-full bg-[#1D4ED8] dark:bg-[#60A5FA] transition-all duration-200"
+                  style={{ width: `${Math.min(100, Math.max(0, liveProgress.percent))}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {/* QR Display + Code */}
           <div className="mt-6 flex flex-col items-center text-center">
@@ -987,6 +1196,85 @@ export function SendView({
           )}
         </div>
 
+        {airGapPendingFile && (
+          <div className="mt-4 rounded-2xl border border-[#A7F3D0] dark:border-[#065F46] bg-[#ECFDF5] dark:bg-[#064E3B]/25 p-4 space-y-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#065F46] dark:text-[#6EE7B7]">
+                  <Radio className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t.airGapBadge}</span>
+                </div>
+                <div className="mt-0.5 text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] truncate">
+                  {airGapPendingFile.file.name}
+                </div>
+                <div className="text-[11px] text-[#047857] dark:text-[#A7F3D0]/85 tabular-nums">
+                  {formatBytes(airGapPendingFile.originalBytes)} → {formatBytes(airGapPendingFile.compressedBytes)} compressed · 0 bytes to server
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Cancel air-gap"
+                onClick={() => {
+                  setAirGapPendingFile(null);
+                  setAirGapPin('');
+                }}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#065F46] dark:text-[#6EE7B7] hover:bg-[#D1FAE5]/70"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-[#047857] dark:text-[#A7F3D0]/90">
+              {t.airGapPinRequired}
+            </p>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                dir="ltr"
+                maxLength={6}
+                value={airGapPin}
+                onChange={(e) => {
+                  setAirGapPin(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  if (error) setError(null);
+                }}
+                placeholder={t.pinPlaceholder}
+                className="min-h-[44px] flex-1 rounded-xl border border-[#6EE7B7] dark:border-[#065F46] bg-white dark:bg-[#131926] px-4 font-mono text-base font-semibold tracking-[0.2em] text-[#0F172A] dark:text-[#F1F5F9] placeholder:font-sans placeholder:text-xs placeholder:font-normal placeholder:tracking-normal"
+              />
+              <button
+                type="button"
+                onClick={handleStartAirGap}
+                disabled={airGapBuilding || airGapPin.length < 4}
+                className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-xl bg-[#059669] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#047857] disabled:opacity-50"
+              >
+                {airGapBuilding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Radio className="h-4 w-4" />}
+                <span>{t.airGapStartBtn}</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const f = airGapPendingFile.file;
+                setAirGapPendingFile(null);
+                setAirGapPin('');
+                uploadFiles([f]);
+              }}
+              className="text-[11px] font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:underline"
+            >
+              {lang === 'ur' ? 'اس کے بجائے سرور پر اپلوڈ کریں' : 'Upload to server instead'}
+            </button>
+          </div>
+        )}
+
+        {airGapNotice && (
+          <div className="mt-4 rounded-xl border border-[#FCD34D]/60 dark:border-[#78350F] bg-[#FEF3C7]/70 dark:bg-[#78350F]/25 px-4 py-2.5 text-xs font-medium text-[#92400E] dark:text-[#FCD34D]">
+            {airGapNotice}
+          </div>
+        )}
+
         {error && (
           <div
             role="alert"
@@ -1092,6 +1380,74 @@ export function SendView({
               </span>
             </button>
           )}
+
+          {/* Zero-Server Animated QR toggle (Air-Gap mode) */}
+          {airGapSupported && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={airGapEnabled}
+              onClick={() => {
+                setAirGapEnabled((prev) => !prev);
+                setAirGapNotice(null);
+                setAirGapPendingFile(null);
+              }}
+              className="sm:col-span-2 flex min-h-[44px] items-start justify-between gap-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0F1521] border border-[#E4E7EC] dark:border-[#232D3F] px-3.5 py-2.5 text-start transition-colors hover:bg-[#F1F5F9] dark:hover:bg-[#1A2233]"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                  <Radio className="h-3.5 w-3.5 shrink-0 text-[#059669] dark:text-[#6EE7B7]" />
+                  <span>{t.airGapLabel}</span>
+                </div>
+                <div className="mt-0.5 text-[11px] leading-snug text-[#5B6678] dark:text-[#94A3B8]">
+                  {t.airGapDesc}
+                </div>
+              </div>
+              <span
+                dir="ltr"
+                className={`mt-1 inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+                  airGapEnabled ? 'bg-[#059669]' : 'bg-[#CBD5E1] dark:bg-[#334155]'
+                }`}
+              >
+                <span
+                  className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+                    airGapEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+          )}
+
+          {/* Screenshot-blocking blur shield option */}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={blurProtected}
+            onClick={() => setBlurProtected((prev) => !prev)}
+            className="sm:col-span-2 flex min-h-[44px] items-start justify-between gap-3 rounded-xl bg-[#F8FAFC] dark:bg-[#0F1521] border border-[#E4E7EC] dark:border-[#232D3F] px-3.5 py-2.5 text-start transition-colors hover:bg-[#F1F5F9] dark:hover:bg-[#1A2233]"
+          >
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                <EyeOff className="h-3.5 w-3.5 shrink-0 text-[#7C3AED] dark:text-[#C4B5FD]" />
+                <span>{t.blurProtectLabel}</span>
+              </div>
+              <div className="mt-0.5 text-[11px] leading-snug text-[#5B6678] dark:text-[#94A3B8]">
+                {t.blurProtectDesc}
+              </div>
+            </div>
+            <span
+              dir="ltr"
+              className={`mt-1 inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+                blurProtected ? 'bg-[#7C3AED]' : 'bg-[#CBD5E1] dark:bg-[#334155]'
+              }`}
+            >
+              <span
+                className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+                  blurProtected ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </span>
+          </button>
 
           {/* Optional 4–6 digit PIN lock */}
           <div className="sm:col-span-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0F1521] px-3.5 py-3 space-y-3">

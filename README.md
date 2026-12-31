@@ -9,6 +9,10 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 - **Multi-file & ZIP Bundling** — Select or drop up to 20 photos, PDFs, or files together to automatically bundle them into one downloadable ZIP archive under a single QR code.
 - **End-to-End Encryption (E2EE)** — Encrypts single files and multi-file ZIP bundles right inside the sender's browser using Web Crypto AES-256-GCM before upload; the decryption key lives only in the QR code URL fragment (`#k=...`) so the server never sees file contents, original filenames, or keys.
 - **One-Time Self-Destruct & Custom Expiry** — Choose whether a transfer link expires after **1 download** (immediately deletes the file upon completion), **10 minutes**, **1 hour**, or **24 hours**.
+- **Zero-Server Animated QR Sharing (Air-Gap Mode)** — For small PDFs and documents (~3 KB compressed), compresses with `pako`, encrypts with AES-256-GCM (PBKDF2 key derived from sender's PIN), and streams cycling QR frames via `requestAnimationFrame` with zero bytes uploaded to the server. Automatically falls back to encrypted server upload for larger files.
+- **Sender Analytics & Control Dashboard** — View scans, unique devices, downloads, failed PIN attempts, a 24-hour open/scan heatmap, a city-level geographic scan map, one-tap revoke all active links, compliance CSV audit export, and configurable auto-archive thresholds (`1`, `7`, `30`, or `90` days).
+- **Resumable Downloads & Live Progress Relay** — Downloads support HTTP `Range` (`206 Partial Content`) with chunks saved in `IndexedDB` so slow or dropped connections resume right where they stopped. Both sender and recipient see live progress, speed, and ETA relayed over WebSocket (e.g., *"Recipient is 67% through — 2 min remaining."*).
+- **One-Time Self-Destruct Read Receipts & Blur Shield** — Recipients see a live self-destruct countdown timer, and senders receive an instant WebSocket read receipt when a file is opened and atomically destroyed after its final byte streams. Optional focus-loss blur protection (`visibilitychange` + `blur` listeners) masks document previews when the window loses focus.
 - **Built-in Scanner** — Scan live using the phone camera (`jsQR`), decode a QR image from the gallery, or enter the code manually.
 - **Custom QR Code Designer** — Reshape generated QR codes with 5 module styles (`Classic`, `Rounded`, `Dots`, `Diamond`, `Pillars`), 3 corner eye styles (`Square`, `Soft`, `Circle`), 6 color themes, optional center badges (`QR`, `PDF`), and 1024×1024 PNG export.
 - **Real-Time Transfer Updates** — Live WebSocket updates (`ws`) keep sender and receiver synced on delivery status.
@@ -25,7 +29,7 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 
 - **Frontend:** React 19, TypeScript, Vite 8, Tailwind CSS v4, Framer Motion, Lucide React
 - **QR & Scanning:** `qrcode`, `jsqr`
-- **Encryption & Bundling:** Web Crypto API (`AES-256-GCM`), `fflate` (client-side ZIP bundling before encryption)
+- **Encryption & Bundling:** Web Crypto API (`AES-256-GCM`, `PBKDF2`), `pako` (air-gap compression), `fflate` (client-side ZIP bundling before encryption)
 - **Backend:** Express 4, Multer (file uploads), Archiver (server-side ZIP bundling), WebSockets (`ws`)
 - **PWA:** `vite-plugin-pwa`
 
@@ -50,9 +54,11 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 │   │   ├── FileTypeIcon.tsx      # File type iconography
 │   │   ├── PWAInstallButton.tsx  # Header install action
 │   │   ├── InstallAppBanner.tsx  # Dismissible mobile install banner
-│   │   └── OfflineIndicator.tsx  # Network connectivity banner
+│   │   ├── AirGapQr.tsx          # Animated multi-part QR player (zero-server mode)
+│   │   ├── AnalyticsView.tsx     # Sender analytics, heatmap, city map, revoke & CSV export
+│   │   ├── OfflineIndicator.tsx  # Network connectivity banner
 │   ├── hooks/              # PWA install, online status, and WebSocket transfer hooks
-│   └── lib/                # Bilingual copy (i18n), formatting utilities, and browser E2EE (`e2ee.ts`)
+│   └── lib/                # Bilingual copy (i18n), format helpers, E2EE (`e2ee.ts`), and Air-Gap QR (`airgap.ts`)
 ├── server.ts               # Express API, WebSocket server, upload handling & auth storage
 ├── vite.config.ts          # Vite + PWA configuration
 ├── metadata.json           # App metadata & camera permission

@@ -1,6 +1,6 @@
 export type Language = 'ur' | 'en';
 export type ThemeMode = 'light' | 'dark';
-export type ActiveTab = 'home' | 'send' | 'scan' | 'history' | 'auth' | 'admin';
+export type ActiveTab = 'home' | 'send' | 'scan' | 'history' | 'dashboard' | 'auth' | 'admin';
 
 export type TransferStatus = 'active' | 'scanned' | 'downloading' | 'completed' | 'deleted' | 'expired';
 
@@ -29,7 +29,32 @@ export interface TransferInfo {
   scanCount: number;
   lastReceiverDevice?: string;
   previewable: boolean;
+  blurProtected?: boolean;
+  openedAt?: number;
+  destroyedAt?: number;
+  downloadProgress?: TransferProgressPayload;
+  revokedAt?: number;
+  archived?: boolean;
   events: TransferEvent[];
+}
+
+export interface TransferProgressPayload {
+  code: string;
+  percent: number;
+  bytesReceived: number;
+  totalBytes: number;
+  speedBps: number;
+  etaSeconds: number;
+  device?: string;
+  updatedAt: number;
+}
+
+export interface TransferReadReceiptPayload {
+  code: string;
+  openedAt: number;
+  destroyedAt?: number;
+  device?: string;
+  oneTime: boolean;
 }
 
 export interface UploadResponse {
@@ -70,6 +95,7 @@ export interface SystemSettings {
   allowPublicUploads: boolean;
   requireAuthForUpload: boolean;
   allowGuestDemo: boolean;
+  archiveAfterDays: number;
   maintenanceNotice: string;
 }
 
@@ -101,8 +127,73 @@ export interface AuditLogEntry {
   target?: string;
 }
 
+export type AnalyticsEventType = 'scan' | 'open' | 'download' | 'pin_fail';
+
+export interface TransferAnalyticsEvent {
+  id: string;
+  transferCode: string;
+  fileName: string;
+  ownerUserId?: string;
+  eventType: AnalyticsEventType;
+  device: string;
+  deviceFingerprint: string;
+  city: string;
+  country: string;
+  lat?: number;
+  lon?: number;
+  timestamp: number;
+}
+
+export interface SenderTransferSummary {
+  code: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  createdAt: number;
+  expiresAt: number;
+  revokedAt?: number;
+  archived: boolean;
+  oneTime: boolean;
+  protected: boolean;
+  encrypted: boolean;
+  status: TransferStatus;
+  scanCount: number;
+  downloadCount: number;
+  uniqueDevices: number;
+  pinFailCount: number;
+  senderDevice: string;
+}
+
+export interface CityStat {
+  city: string;
+  country: string;
+  lat?: number;
+  lon?: number;
+  count: number;
+}
+
+export interface DashboardAnalyticsResponse {
+  kpis: {
+    totalTransfers: number;
+    activeLinks: number;
+    revokedLinks: number;
+    archivedCount: number;
+    totalScans: number;
+    uniqueDevices: number;
+    totalDownloads: number;
+    pinFails: number;
+  };
+  heatmap: number[]; // 24 hourly buckets (0-23)
+  cities: CityStat[];
+  transfers: SenderTransferSummary[];
+  events: TransferAnalyticsEvent[];
+  archiveAfterDays: number;
+}
+
 export type WSServerMessage =
   | { type: 'transfer:state'; transfer: TransferInfo }
   | { type: 'transfer:updated'; transfer: TransferInfo }
+  | { type: 'transfer:progress'; progress: TransferProgressPayload }
+  | { type: 'transfer:read_receipt'; receipt: TransferReadReceiptPayload }
   | { type: 'transfer:not_found'; code: string }
   | { type: 'pong' };

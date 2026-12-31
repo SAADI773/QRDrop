@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   BadgeCheck,
+  BarChart3,
   Check,
   ChevronDown,
   Eye,
@@ -41,6 +42,7 @@ interface AuthFormProps {
   onUserUpdated?: (user: AuthUser) => void;
   onLogout: () => void;
   onOpenAdmin: () => void;
+  onOpenDashboard?: () => void;
   onRefreshStatus: () => void;
   theme?: ThemeMode;
   onToggleTheme?: () => void;
@@ -59,6 +61,7 @@ export function AuthModalContent({
   onUserUpdated,
   onLogout,
   onOpenAdmin,
+  onOpenDashboard,
   onRefreshStatus,
   theme,
   onToggleTheme,
@@ -485,6 +488,20 @@ export function AuthModalContent({
         </div>
 
         <div className="flex flex-col gap-2.5 pt-1">
+          {onOpenDashboard && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenDashboard();
+                onClose?.();
+              }}
+              className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] px-5 py-2.5 text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:bg-[#EEF2F6] dark:hover:bg-[#1E293B] transition-colors"
+            >
+              <BarChart3 className="h-4 w-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
+              <span>{isUr ? 'اینالیٹکس ڈیش بورڈ کھولیں' : 'Open Transfer Dashboard'}</span>
+            </button>
+          )}
+
           {user.role === 'admin' && (
             <button
               type="button"

@@ -10,11 +10,18 @@ import { ZipArchive } from 'archiver';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
   AdminOverview,
+  AnalyticsEventType,
   AuditLogEntry,
   AuthUser,
+  CityStat,
+  DashboardAnalyticsResponse,
+  SenderTransferSummary,
   SystemSettings,
+  TransferAnalyticsEvent,
   TransferEvent,
   TransferInfo,
+  TransferProgressPayload,
+  TransferReadReceiptPayload,
   TransferStatus,
   UserRole,
 } from './src/types.ts';
@@ -88,12 +95,23 @@ interface StoredTransfer {
   lastReceiverDevice?: string;
   events: TransferEvent[];
   fileDeleted: boolean;
+  revokedAt?: number;
+  archived?: boolean;
+  pinFailCount: number;
+  blurProtected?: boolean;
+  openedAt?: number;
+  destroyedAt?: number;
+  downloadProgress?: TransferProgressPayload;
+  oneTimeSessionId?: string;
+  oneTimeSessionUpdatedAt?: number;
 }
 
 interface PersistedState {
   users: StoredUser[];
   settings: SystemSettings;
   auditLogs: AuditLogEntry[];
+  analyticsEvents?: TransferAnalyticsEvent[];
+  transferLedger?: SenderTransferSummary[];
 }
 
 const DEFAULT_SETTINGS: SystemSettings = {
@@ -102,15 +120,18 @@ const DEFAULT_SETTINGS: SystemSettings = {
   allowPublicUploads: true,
   requireAuthForUpload: false,
   allowGuestDemo: true,
+  archiveAfterDays: 7,
   maintenanceNotice: '',
 };
 
 const users = new Map<string, StoredUser>();
 const sessions = new Map<string, StoredSession>();
 const transfers = new Map<string, StoredTransfer>();
+const transferLedger = new Map<string, SenderTransferSummary>();
 const roomSockets = new Map<string, Set<WebSocket>>();
 let settings: SystemSettings = { ...DEFAULT_SETTINGS };
 let auditLogs: AuditLogEntry[] = [];
+let analyticsEvents: TransferAnalyticsEvent[] = [];
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -164,10 +185,22 @@ function loadStateFromDisk(): void {
       } else {
         merged.defaultTtlMinutes = 60;
       }
+      const rawArchive = Number(merged.archiveAfterDays);
+      merged.archiveAfterDays = [1, 7, 30, 90].includes(rawArchive) ? rawArchive : 7;
       settings = merged;
     }
     if (Array.isArray(parsed.auditLogs)) {
       auditLogs = parsed.auditLogs.slice(-200);
+    }
+    if (Array.isArray(parsed.analyticsEvents)) {
+      analyticsEvents = parsed.analyticsEvents.slice(-2000);
+    }
+    if (Array.isArray(parsed.transferLedger)) {
+      for (const entry of parsed.transferLedger) {
+        if (entry && typeof entry.code === 'string') {
+          transferLedger.set(entry.code, entry);
+        }
+      }
     }
   } catch {
     // Ignore corrupt store file and start clean
@@ -180,6 +213,8 @@ function saveStateToDisk(): void {
       users: Array.from(users.values()).filter((u) => u.role !== 'guest'),
       settings,
       auditLogs: auditLogs.slice(-200),
+      analyticsEvents: analyticsEvents.slice(-2000),
+      transferLedger: Array.from(transferLedger.values()).slice(-500),
     };
     fs.writeFileSync(STORE_PATH, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
   } catch {
@@ -188,6 +223,229 @@ function saveStateToDisk(): void {
 }
 
 loadStateFromDisk();
+
+const CITY_COORDS: Record<string, [number, number]> = {
+  karachi: [24.86, 67.01],
+  lahore: [31.52, 74.35],
+  islamabad: [33.68, 73.05],
+  rawalpindi: [33.57, 73.02],
+  peshawar: [34.01, 71.52],
+  multan: [30.16, 71.52],
+  faisalabad: [31.45, 73.14],
+  dubai: [25.2, 55.27],
+  riyadh: [24.71, 46.68],
+  london: [51.51, -0.13],
+  'new york': [40.71, -74.01],
+  'san francisco': [37.77, -122.42],
+  losangeles: [34.05, -118.24],
+  'los angeles': [34.05, -118.24],
+  toronto: [43.65, -79.38],
+  singapore: [1.35, 103.82],
+  tokyo: [35.68, 139.65],
+  sydney: [-33.87, 151.21],
+  berlin: [52.52, 13.4],
+  paris: [48.86, 2.35],
+  mumbai: [19.08, 72.88],
+  delhi: [28.61, 77.21],
+  istanbul: [41.01, 28.98],
+  cairo: [30.04, 31.24],
+  frankfurt: [50.11, 8.68],
+  amsterdam: [52.37, 4.9],
+  hongkong: [22.32, 114.17],
+  'hong kong': [22.32, 114.17],
+};
+
+function isPrivateIp(ip: string): boolean {
+  const clean = ip.replace(/^::ffff:/, '').trim();
+  return (
+    !clean ||
+    clean === '127.0.0.1' ||
+    clean === '::1' ||
+    clean.startsWith('10.') ||
+    clean.startsWith('192.168.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(clean)
+  );
+}
+
+function extractClientGeo(req: Request): { city: string; country: string; lat?: number; lon?: number } {
+  const rawCity = (
+    req.header('x-appengine-city') ||
+    req.header('cf-ipcity') ||
+    req.header('x-vercel-ip-city') ||
+    req.header('x-geo-city') ||
+    ''
+  ).trim();
+  const rawCountry = (
+    req.header('x-appengine-country') ||
+    req.header('cf-ipcountry') ||
+    req.header('x-vercel-ip-country') ||
+    req.header('x-geo-country') ||
+    ''
+  ).trim();
+  const rawLatLon = (req.header('x-appengine-citylatlong') || '').trim();
+
+  if (rawCity && rawCity !== '?') {
+    const city = sanitizeText(decodeURIComponentSafe(rawCity), 'Unknown city', 60);
+    const country = sanitizeText(rawCountry, '', 8).toUpperCase();
+    let lat: number | undefined;
+    let lon: number | undefined;
+    if (rawLatLon.includes(',')) {
+      const [la, lo] = rawLatLon.split(',').map(Number);
+      if (Number.isFinite(la) && Number.isFinite(lo)) {
+        lat = la;
+        lon = lo;
+      }
+    }
+    if (lat === undefined || lon === undefined) {
+      const coords = CITY_COORDS[city.toLowerCase()];
+      if (coords) {
+        lat = coords[0];
+        lon = coords[1];
+      }
+    }
+    return { city, country, lat, lon };
+  }
+
+  const ip = (req.ip || req.socket.remoteAddress || '').toString();
+  if (isPrivateIp(ip)) {
+    return { city: 'Local network', country: 'LAN' };
+  }
+  return { city: 'Unknown city', country: sanitizeText(rawCountry, '', 8).toUpperCase() };
+}
+
+function decodeURIComponentSafe(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function makeDeviceFingerprint(req: Request, deviceLabel: string): string {
+  const ua = (req.header('user-agent') || '').slice(0, 180);
+  const ip = (req.ip || req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+  const ipPrefix = ip.includes('.') ? ip.split('.').slice(0, 3).join('.') : ip.slice(0, 16);
+  return crypto.createHash('sha256').update(`${ua}|${deviceLabel}|${ipPrefix}`).digest('hex').slice(0, 12);
+}
+
+function syncTransferLedger(record: StoredTransfer): void {
+  const deviceSet = new Set<string>();
+  for (const ev of analyticsEvents) {
+    if (ev.transferCode === record.code) {
+      deviceSet.add(ev.deviceFingerprint);
+    }
+  }
+  const existing = transferLedger.get(record.code);
+  transferLedger.set(record.code, {
+    code: record.code,
+    fileName: record.fileName,
+    mimeType: record.mimeType,
+    size: record.size,
+    createdAt: record.createdAt,
+    expiresAt: record.expiresAt,
+    revokedAt: record.revokedAt,
+    archived: Boolean(record.archived || existing?.archived),
+    oneTime: record.oneTime,
+    protected: Boolean(record.pinHash),
+    encrypted: Boolean(record.encrypted),
+    status: record.status,
+    scanCount: record.scanCount,
+    downloadCount: record.downloadCount,
+    uniqueDevices: deviceSet.size,
+    pinFailCount: record.pinFailCount,
+    senderDevice: record.senderDevice,
+  });
+  if (transferLedger.size > 500) {
+    const oldest = Array.from(transferLedger.values())
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, transferLedger.size - 500);
+    for (const o of oldest) transferLedger.delete(o.code);
+  }
+}
+
+function logAnalyticsEvent(
+  record: StoredTransfer,
+  eventType: AnalyticsEventType,
+  req: Request,
+  deviceLabel: string,
+): void {
+  const geo = extractClientGeo(req);
+  const entry: TransferAnalyticsEvent = {
+    id: crypto.randomBytes(6).toString('hex'),
+    transferCode: record.code,
+    fileName: record.fileName,
+    ownerUserId: record.ownerUserId,
+    eventType,
+    device: deviceLabel.slice(0, 48),
+    deviceFingerprint: makeDeviceFingerprint(req, deviceLabel),
+    city: geo.city,
+    country: geo.country,
+    lat: geo.lat,
+    lon: geo.lon,
+    timestamp: Date.now(),
+  };
+  analyticsEvents.push(entry);
+  if (analyticsEvents.length > 2000) {
+    analyticsEvents = analyticsEvents.slice(-2000);
+  }
+  syncTransferLedger(record);
+  saveStateToDisk();
+}
+
+function autoArchiveOldTransfers(): number {
+  const days = Math.max(1, Number(settings.archiveAfterDays) || 7);
+  const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+  let count = 0;
+  for (const record of transfers.values()) {
+    if (!record.archived && record.createdAt <= cutoff && (record.status === 'expired' || record.status === 'deleted' || record.status === 'completed' || isExpired(record))) {
+      record.archived = true;
+      syncTransferLedger(record);
+      count += 1;
+    }
+  }
+  for (const entry of transferLedger.values()) {
+    if (!entry.archived && entry.createdAt <= cutoff && (entry.status === 'expired' || entry.status === 'deleted' || entry.status === 'completed' || Date.now() >= entry.expiresAt)) {
+      entry.archived = true;
+      count += 1;
+    }
+  }
+  if (count > 0) saveStateToDisk();
+  return count;
+}
+
+function revokeTransferRecord(record: StoredTransfer, actorLabel: string): void {
+  if (record.revokedAt) return;
+  const now = Date.now();
+  record.revokedAt = now;
+  record.status = 'deleted';
+  record.unlockTokens.clear();
+  if (!record.fileDeleted) {
+    safeUnlink(record.storedFileName);
+    record.fileDeleted = true;
+  }
+  pushEvent(record, 'deleted', actorLabel);
+  syncTransferLedger(record);
+  broadcastTransfer(record.code, {
+    type: 'transfer:updated',
+    transfer: toPublicTransfer(record),
+  });
+}
+
+function rejectIfRevoked(record: StoredTransfer, res: Response, includeTransfer = false): boolean {
+  if (record.revokedAt) {
+    const body: Record<string, unknown> = { error: 'REVOKED', revokedAt: record.revokedAt };
+    if (includeTransfer) body.transfer = toPublicTransfer(record);
+    res.status(410).json(body);
+    return true;
+  }
+  return false;
+}
+
+function csvSafeCell(value: unknown): string {
+  const str = String(value ?? '');
+  const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
 
 function addAudit(
   category: AuditLogEntry['category'],
@@ -374,10 +632,55 @@ function toPublicTransfer(record: StoredTransfer): TransferInfo {
     downloadCount: record.downloadCount,
     scanCount: record.scanCount,
     lastReceiverDevice: record.lastReceiverDevice,
-    previewable: !record.encrypted && SAFE_PREVIEW_MIMES.has(record.mimeType),
+    previewable: !record.encrypted && !record.revokedAt && SAFE_PREVIEW_MIMES.has(record.mimeType),
+    blurProtected: Boolean(record.blurProtected),
+    openedAt: record.openedAt,
+    destroyedAt: record.destroyedAt,
+    downloadProgress: record.downloadProgress,
+    revokedAt: record.revokedAt,
+    archived: Boolean(record.archived),
     events: record.events.slice(-20),
   };
 }
+
+function parseHttpRange(
+  rangeHeader: string | undefined,
+  totalSize: number,
+): { start: number; end: number; isPartial: boolean } | 'INVALID' {
+  if (!rangeHeader || totalSize <= 0) {
+    return { start: 0, end: Math.max(0, totalSize - 1), isPartial: false };
+  }
+  const trimmed = rangeHeader.trim();
+  const match = /^bytes=(\d*)-(\d*)$/.exec(trimmed);
+  if (!match) return 'INVALID';
+  const [, startStr, endStr] = match;
+  if (startStr === '' && endStr === '') return 'INVALID';
+
+  let start = 0;
+  let end = totalSize - 1;
+  if (startStr === '') {
+    const suffixLen = Number(endStr);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return 'INVALID';
+    start = Math.max(0, totalSize - suffixLen);
+  } else {
+    start = Number(startStr);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) return 'INVALID';
+    if (endStr !== '') {
+      end = Number(endStr);
+      if (!Number.isSafeInteger(end) || end < start) return 'INVALID';
+      end = Math.min(end, totalSize - 1);
+    }
+  }
+  return { start, end, isPartial: true };
+}
+
+function sanitizeSessionId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  return /^[a-zA-Z0-9_-]{8,64}$/.test(clean) ? clean : null;
+}
+
+const ONE_TIME_LEASE_MS = 2 * 60 * 1000; // Allow disconnected one-time receiver to resume within 2 min
 
 function isValidUnlockToken(record: StoredTransfer, req: Request): boolean {
   if (!record.pinHash) return true;
@@ -511,6 +814,7 @@ setInterval(() => {
       sessions.delete(tokenHash);
     }
   }
+  autoArchiveOldTransfers();
 }, 60_000).unref();
 
 const storage = multer.diskStorage({
@@ -1154,6 +1458,200 @@ app.get('/api/admin/audit', requireAdmin, (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// SENDER DASHBOARD ROUTES (Analytics, One-Tap Revoke, Auto-Archive, CSV)
+// ---------------------------------------------------------------------------
+
+function getOwnedTransferCodes(user: StoredUser): Set<string> {
+  const isAdmin = user.role === 'admin';
+  const codes = new Set<string>();
+  for (const r of transfers.values()) {
+    if (isAdmin || r.ownerUserId === user.id) {
+      codes.add(r.code);
+    }
+  }
+  for (const ev of analyticsEvents) {
+    if (isAdmin || ev.ownerUserId === user.id) {
+      codes.add(ev.transferCode);
+    }
+  }
+  return codes;
+}
+
+app.get('/api/dashboard/analytics', requireAuth, (_req, res) => {
+  const user = res.locals.authUser as StoredUser;
+  autoArchiveOldTransfers();
+  const ownedCodes = getOwnedTransferCodes(user);
+  const ownedEvents = analyticsEvents
+    .filter((ev) => ownedCodes.has(ev.transferCode))
+    .sort((a, b) => b.timestamp - a.timestamp);
+
+  const uniqueDeviceSet = new Set<string>();
+  const heatmap = new Array<number>(24).fill(0);
+  const cityMap = new Map<string, CityStat>();
+  let totalScans = 0;
+  let totalDownloads = 0;
+  let pinFails = 0;
+
+  for (const ev of ownedEvents) {
+    uniqueDeviceSet.add(ev.deviceFingerprint);
+    const hour = new Date(ev.timestamp).getHours();
+    if (ev.eventType === 'scan' || ev.eventType === 'open') {
+      heatmap[hour] = (heatmap[hour] || 0) + 1;
+    }
+    if (ev.eventType === 'scan') totalScans += 1;
+    if (ev.eventType === 'download') totalDownloads += 1;
+    if (ev.eventType === 'pin_fail') pinFails += 1;
+
+    if (ev.eventType === 'scan' || ev.eventType === 'open') {
+      const key = `${ev.city.toLowerCase()}|${ev.country.toLowerCase()}`;
+      const existing = cityMap.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        cityMap.set(key, {
+          city: ev.city,
+          country: ev.country,
+          lat: ev.lat,
+          lon: ev.lon,
+          count: 1,
+        });
+      }
+    }
+  }
+
+  // Merge active in-memory transfers and persisted ledger summaries
+  const summaryMap = new Map<string, SenderTransferSummary>();
+  for (const code of ownedCodes) {
+    const ledger = transferLedger.get(code);
+    if (ledger) summaryMap.set(code, { ...ledger });
+    const live = transfers.get(code);
+    if (live) {
+      if (isExpired(live) && live.status !== 'expired' && live.status !== 'deleted') {
+        expireRecord(live);
+      }
+      syncTransferLedger(live);
+      const updatedLedger = transferLedger.get(code);
+      if (updatedLedger) summaryMap.set(code, { ...updatedLedger });
+    }
+  }
+
+  const summaries = Array.from(summaryMap.values()).sort((a, b) => b.createdAt - a.createdAt);
+  const now = Date.now();
+  let activeLinks = 0;
+  let revokedLinks = 0;
+  let archivedCount = 0;
+  for (const s of summaries) {
+    if (s.revokedAt) revokedLinks += 1;
+    if (s.archived) archivedCount += 1;
+    if (!s.revokedAt && !s.archived && s.status !== 'expired' && s.status !== 'deleted' && now < s.expiresAt) {
+      activeLinks += 1;
+    }
+  }
+
+  const payload: DashboardAnalyticsResponse = {
+    kpis: {
+      totalTransfers: summaries.length,
+      activeLinks,
+      revokedLinks,
+      archivedCount,
+      totalScans,
+      uniqueDevices: uniqueDeviceSet.size,
+      totalDownloads,
+      pinFails,
+    },
+    heatmap,
+    cities: Array.from(cityMap.values()).sort((a, b) => b.count - a.count).slice(0, 20),
+    transfers: summaries,
+    events: ownedEvents.slice(0, 150),
+    archiveAfterDays: settings.archiveAfterDays,
+  };
+
+  res.json(payload);
+});
+
+app.post('/api/dashboard/revoke-all', requireAuth, (_req, res) => {
+  const user = res.locals.authUser as StoredUser;
+  const isAdmin = user.role === 'admin';
+  let revokedCount = 0;
+
+  for (const record of transfers.values()) {
+    if (!isAdmin && record.ownerUserId !== user.id) continue;
+    if (record.revokedAt || record.status === 'expired' || record.status === 'deleted') continue;
+    revokeTransferRecord(record, user.role === 'admin' ? 'Admin' : user.name);
+    revokedCount += 1;
+  }
+
+  addAudit('admin', `One-tap revoked ${revokedCount} active link(s)`, user.email);
+  res.json({ ok: true, revokedCount });
+});
+
+app.post('/api/dashboard/transfers/:code/revoke', requireAuth, (req, res) => {
+  const user = res.locals.authUser as StoredUser;
+  const code = normalizeCode(req.params.code || '');
+  if (!code) {
+    res.status(400).json({ error: 'INVALID_CODE' });
+    return;
+  }
+  const record = transfers.get(code);
+  if (!record) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+  if (user.role !== 'admin' && record.ownerUserId !== user.id) {
+    res.status(403).json({ error: 'FORBIDDEN' });
+    return;
+  }
+  revokeTransferRecord(record, user.role === 'admin' ? 'Admin' : user.name);
+  addAudit('transfer', 'Sender revoked link', user.email, code);
+  res.json({ ok: true, transfer: toPublicTransfer(record) });
+});
+
+app.patch('/api/dashboard/settings', requireAuth, (req, res) => {
+  const user = res.locals.authUser as StoredUser;
+  const rawDays = Number(req.body?.archiveAfterDays);
+  if (![1, 7, 30, 90].includes(rawDays)) {
+    res.status(400).json({ error: 'INVALID_ARCHIVE_DAYS' });
+    return;
+  }
+  settings.archiveAfterDays = rawDays;
+  const archivedNow = autoArchiveOldTransfers();
+  saveStateToDisk();
+  addAudit('system', `Updated auto-archive threshold to ${rawDays}d`, user.email);
+  res.json({ ok: true, archiveAfterDays: settings.archiveAfterDays, archivedNow });
+});
+
+app.get('/api/dashboard/export-csv', requireAuth, (_req, res) => {
+  const user = res.locals.authUser as StoredUser;
+  const ownedCodes = getOwnedTransferCodes(user);
+  const ownedEvents = analyticsEvents
+    .filter((ev) => ownedCodes.has(ev.transferCode))
+    .sort((a, b) => b.timestamp - a.timestamp);
+
+  const header = ['Timestamp', 'Event', 'Code', 'FileName', 'Device', 'DeviceHash', 'City', 'Country', 'RevokedAt'];
+  const rows = ownedEvents.map((ev) => {
+    const ledger = transferLedger.get(ev.transferCode);
+    const revokedIso = ledger?.revokedAt ? new Date(ledger.revokedAt).toISOString() : '';
+    return [
+      new Date(ev.timestamp).toISOString(),
+      ev.eventType,
+      ev.transferCode,
+      ev.fileName,
+      ev.device,
+      ev.deviceFingerprint,
+      ev.city,
+      ev.country,
+      revokedIso,
+    ];
+  });
+
+  const csv = [header, ...rows].map((row) => row.map(csvSafeCell).join(',')).join('\n');
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="qrdrop-audit-${new Date().toISOString().slice(0, 10)}.csv"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(csv);
+});
+
+// ---------------------------------------------------------------------------
 // TRANSFER ROUTES (respects live admin settings)
 // ---------------------------------------------------------------------------
 
@@ -1232,6 +1730,7 @@ app.post('/api/transfers', (req: Request, res: Response) => {
         ? 1440
         : settings.defaultTtlMinutes;
     const isEncrypted = req.body?.encrypted === 'true' || req.body?.encrypted === '1';
+    const blurProtected = req.body?.blurProtected === 'true' || req.body?.blurProtected === '1';
     const rawPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     let pinHash: string | undefined;
     if (rawPin.length > 0) {
@@ -1330,17 +1829,20 @@ app.post('/api/transfers', (req: Request, res: Response) => {
       downloadCount: 0,
       activeDownloadCount: 0,
       scanCount: 0,
+      pinFailCount: 0,
+      blurProtected,
       events: [],
       fileDeleted: false,
     };
 
     if (auth?.user) {
       auth.user.transfersCount += 1;
-      saveStateToDisk();
     }
 
     pushEvent(record, 'created', senderDevice);
     transfers.set(code, record);
+    syncTransferLedger(record);
+    saveStateToDisk();
     addAudit(
       'transfer',
       isEncrypted && uploadedFiles.length === 1
@@ -1376,20 +1878,50 @@ app.get('/api/transfers/:code', (req: Request, res: Response) => {
     expireRecord(record);
   }
 
-  const notifyScan = req.query.notify === '1';
-  if (notifyScan && !record.fileDeleted && record.status !== 'expired' && record.status !== 'deleted') {
+  // Revocation middleware check
+  if (rejectIfRevoked(record, res, true)) {
+    return;
+  }
+
+  const notifyParam = req.query.notify;
+  const isScanNotify = notifyParam === '1';
+  const isOpenNotify = notifyParam === 'open';
+  if ((isScanNotify || isOpenNotify) && !record.fileDeleted && record.status !== 'expired' && record.status !== 'deleted') {
     const device = sanitizeText(req.query.device, 'Unknown device', 48);
-    record.scanCount += 1;
-    record.lastReceiverDevice = device;
-    if (record.status === 'active') {
-      record.status = 'scanned';
+    if (!record.openedAt) {
+      record.openedAt = Date.now();
     }
-    pushEvent(record, 'scanned', device);
+    if (isScanNotify) {
+      record.scanCount += 1;
+      record.lastReceiverDevice = device;
+      if (record.status === 'active') {
+        record.status = 'scanned';
+      }
+      pushEvent(record, 'scanned', device);
+      broadcastTransfer(code, {
+        type: 'transfer:updated',
+        transfer: toPublicTransfer(record),
+      });
+      addAudit('transfer', 'QR scanned', device, code);
+      logAnalyticsEvent(record, 'scan', req, device);
+    } else {
+      logAnalyticsEvent(record, 'open', req, device);
+      broadcastTransfer(code, {
+        type: 'transfer:updated',
+        transfer: toPublicTransfer(record),
+      });
+    }
+    const receipt: TransferReadReceiptPayload = {
+      code,
+      openedAt: record.openedAt,
+      destroyedAt: record.destroyedAt,
+      device,
+      oneTime: record.oneTime,
+    };
     broadcastTransfer(code, {
-      type: 'transfer:updated',
-      transfer: toPublicTransfer(record),
+      type: 'transfer:read_receipt',
+      receipt,
     });
-    addAudit('transfer', 'QR scanned', device, code);
   }
 
   res.json({ transfer: toPublicTransfer(record) });
@@ -1411,6 +1943,10 @@ app.post('/api/transfers/:code/unlock', (req: Request, res: Response) => {
   if (isExpired(record)) {
     expireRecord(record);
     res.status(410).json({ error: 'EXPIRED' });
+    return;
+  }
+
+  if (rejectIfRevoked(record, res)) {
     return;
   }
 
@@ -1446,6 +1982,9 @@ app.post('/api/transfers/:code/unlock', (req: Request, res: Response) => {
 
   if (!verifyPassword(pin, record.pinHash)) {
     record.pinFailedAttempts += 1;
+    record.pinFailCount += 1;
+    const failDevice = sanitizeText(req.body?.device, 'Unknown device', 48);
+    logAnalyticsEvent(record, 'pin_fail', req, failDevice);
     if (record.pinFailedAttempts >= MAX_PIN_TOTAL_ATTEMPTS) {
       addAudit('transfer', 'PIN locked after max failed attempts', 'Receiver', code);
       res.status(423).json({ error: 'PIN_LOCKED' });
@@ -1494,7 +2033,16 @@ app.get('/api/transfers/:code/preview', (req: Request, res: Response) => {
   }
 
   const record = transfers.get(code);
-  if (!record || isExpired(record) || record.fileDeleted || record.status === 'deleted' || (record.oneTime && record.downloadCount >= 1)) {
+  if (!record) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+
+  if (rejectIfRevoked(record, res)) {
+    return;
+  }
+
+  if (isExpired(record) || record.fileDeleted || record.status === 'deleted' || (record.oneTime && record.downloadCount >= 1)) {
     res.status(404).json({ error: 'NOT_FOUND' });
     return;
   }
@@ -1557,12 +2105,29 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
     return;
   }
 
-  if (record.fileDeleted || record.status === 'deleted' || (record.oneTime && record.downloadCount >= 1)) {
-    res.status(410).json({ error: 'DELETED' });
+  if (rejectIfRevoked(record, res)) {
     return;
   }
 
+  if (record.fileDeleted || record.status === 'deleted' || (record.oneTime && record.downloadCount >= 1)) {
+    res.status(410).json({ error: 'DELETED', destroyedAt: record.destroyedAt });
+    return;
+  }
+
+  const dlSession =
+    sanitizeSessionId(req.header('X-Download-Session')) ||
+    sanitizeSessionId(req.query.dlSession);
+  const nowMs = Date.now();
+  const leaseFresh =
+    Boolean(record.oneTimeSessionId) &&
+    Boolean(record.oneTimeSessionUpdatedAt) &&
+    nowMs - (record.oneTimeSessionUpdatedAt ?? 0) < ONE_TIME_LEASE_MS;
+
   if (record.oneTime && record.activeDownloadCount >= 1) {
+    res.status(409).json({ error: 'DOWNLOAD_IN_PROGRESS' });
+    return;
+  }
+  if (record.oneTime && leaseFresh && dlSession !== record.oneTimeSessionId) {
     res.status(409).json({ error: 'DOWNLOAD_IN_PROGRESS' });
     return;
   }
@@ -1578,24 +2143,57 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
     return;
   }
 
+  const rangeResult = parseHttpRange(req.header('Range'), record.size);
+  if (rangeResult === 'INVALID') {
+    res.setHeader('Content-Range', `bytes */${record.size}`);
+    res.status(416).json({ error: 'RANGE_NOT_SATISFIABLE' });
+    return;
+  }
+
+  const { start, end, isPartial } = rangeResult;
+  const chunkLength = record.size > 0 ? end - start + 1 : 0;
+  const isFinalChunk = record.size === 0 || end === record.size - 1;
+
   const device = sanitizeText(req.query.device, 'Unknown device', 48);
   record.lastReceiverDevice = device;
+  if (!record.openedAt) {
+    record.openedAt = nowMs;
+  }
+  if (record.oneTime && dlSession) {
+    record.oneTimeSessionId = dlSession;
+    record.oneTimeSessionUpdatedAt = nowMs;
+  }
+  const wasDownloading = record.status === 'downloading';
   record.status = 'downloading';
-  pushEvent(record, 'downloading', device);
+  if (!wasDownloading || start === 0) {
+    pushEvent(record, 'downloading', device);
+  }
   broadcastTransfer(code, {
     type: 'transfer:updated',
     transfer: toPublicTransfer(record),
   });
 
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Content-Type', 'application/octet-stream');
-  res.setHeader('Content-Length', String(record.size));
+  res.setHeader('Content-Length', String(chunkLength));
   res.setHeader('Content-Disposition', buildContentDisposition('attachment', record.fileName));
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-File-Name', encodeURIComponent(record.fileName));
   res.setHeader('X-File-Mime', record.mimeType);
+  res.setHeader('X-Total-Size', String(record.size));
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, X-Total-Size');
+
+  if (isPartial) {
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${record.size}`);
+  }
 
   let streamFinished = false;
   let released = false;
+  let sentBytesInStream = 0;
+  const streamStartAt = Date.now();
+  let lastProgressEmitAt = 0;
+
   record.activeDownloadCount += 1;
   const releaseActiveDownload = () => {
     if (!released) {
@@ -1603,7 +2201,43 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
       record.activeDownloadCount = Math.max(0, record.activeDownloadCount - 1);
     }
   };
-  const stream = fs.createReadStream(filePath);
+
+  const emitServerProgress = (force = false) => {
+    const tNow = Date.now();
+    if (!force && tNow - lastProgressEmitAt < 350) return;
+    lastProgressEmitAt = tNow;
+    const bytesReceived = Math.min(record.size, start + sentBytesInStream);
+    const percent = record.size > 0 ? Math.min(100, Math.round((bytesReceived / record.size) * 100)) : 100;
+    const elapsedSec = Math.max(0.05, (tNow - streamStartAt) / 1000);
+    const speedBps = sentBytesInStream > 0 ? Math.round(sentBytesInStream / elapsedSec) : 0;
+    const remaining = Math.max(0, record.size - bytesReceived);
+    const etaSeconds = speedBps > 0 ? Math.min(86400, Math.ceil(remaining / speedBps)) : 0;
+    const payload: TransferProgressPayload = {
+      code,
+      percent,
+      bytesReceived,
+      totalBytes: record.size,
+      speedBps,
+      etaSeconds,
+      device,
+      updatedAt: tNow,
+    };
+    record.downloadProgress = payload;
+    if (record.oneTime && record.oneTimeSessionId) {
+      record.oneTimeSessionUpdatedAt = tNow;
+    }
+    broadcastTransfer(code, {
+      type: 'transfer:progress',
+      progress: payload,
+    });
+  };
+
+  const stream = record.size > 0 ? fs.createReadStream(filePath, { start, end }) : fs.createReadStream(filePath);
+
+  stream.on('data', (chunk: Buffer | string) => {
+    sentBytesInStream += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength;
+    emitServerProgress(false);
+  });
 
   stream.on('error', () => {
     releaseActiveDownload();
@@ -1615,26 +2249,50 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
   res.on('finish', () => {
     streamFinished = true;
     releaseActiveDownload();
-    record.downloadCount += 1;
-    record.status = 'completed';
-    pushEvent(record, 'completed', device);
-    addAudit('transfer', 'File downloaded', device, `${code} (${record.fileName})`);
 
-    if (record.oneTime) {
-      if (!record.fileDeleted) {
-        safeUnlink(record.storedFileName);
+    if (isFinalChunk) {
+      emitServerProgress(true);
+      const completedAt = Date.now();
+      record.downloadCount += 1;
+      record.status = 'completed';
+      pushEvent(record, 'completed', device);
+      addAudit('transfer', 'File downloaded', device, `${code} (${record.fileName})`);
+      logAnalyticsEvent(record, 'download', req, device);
+
+      // Atomic synchronous self-destruct on first completed final-byte stream
+      if (record.oneTime && !record.fileDeleted) {
         record.fileDeleted = true;
-      }
-      record.status = 'deleted';
-      record.unlockTokens.clear();
-      pushEvent(record, 'deleted');
-      addAudit('transfer', 'One-time transfer self-destructed', device, code);
-    }
+        record.status = 'deleted';
+        record.destroyedAt = completedAt;
+        record.oneTimeSessionId = undefined;
+        record.oneTimeSessionUpdatedAt = undefined;
+        record.unlockTokens.clear();
+        safeUnlink(record.storedFileName);
+        pushEvent(record, 'deleted');
+        addAudit('transfer', 'One-time transfer self-destructed', device, code);
+        syncTransferLedger(record);
+        saveStateToDisk();
 
-    broadcastTransfer(code, {
-      type: 'transfer:updated',
-      transfer: toPublicTransfer(record),
-    });
+        const receipt: TransferReadReceiptPayload = {
+          code,
+          openedAt: record.openedAt ?? completedAt,
+          destroyedAt: completedAt,
+          device,
+          oneTime: true,
+        };
+        broadcastTransfer(code, {
+          type: 'transfer:read_receipt',
+          receipt,
+        });
+      }
+
+      broadcastTransfer(code, {
+        type: 'transfer:updated',
+        transfer: toPublicTransfer(record),
+      });
+    } else if (record.oneTime && record.oneTimeSessionId) {
+      record.oneTimeSessionUpdatedAt = Date.now();
+    }
   });
 
   res.on('close', () => {
@@ -1700,6 +2358,7 @@ async function startServer() {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
   const aliveMap = new WeakMap<WebSocket, boolean>();
   const socketRoomMap = new WeakMap<WebSocket, string>();
+  const lastClientProgressMap = new WeakMap<WebSocket, number>();
 
   wss.on('connection', (ws) => {
     aliveMap.set(ws, true);
@@ -1708,7 +2367,15 @@ async function startServer() {
     });
 
     ws.on('message', (data) => {
-      let msg: { type?: string; code?: string };
+      let msg: {
+        type?: string;
+        code?: string;
+        bytesReceived?: unknown;
+        totalBytes?: unknown;
+        speedBps?: unknown;
+        etaSeconds?: unknown;
+        device?: unknown;
+      };
       try {
         msg = JSON.parse(data.toString());
       } catch {
@@ -1719,6 +2386,49 @@ async function startServer() {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'pong' }));
         }
+        return;
+      }
+
+      if (msg.type === 'download:progress') {
+        const room = socketRoomMap.get(ws);
+        if (!room) return;
+        const record = transfers.get(room);
+        if (!record || record.fileDeleted || record.revokedAt) return;
+        const tNow = Date.now();
+        const prev = lastClientProgressMap.get(ws) ?? 0;
+        if (tNow - prev < 350) return;
+        lastClientProgressMap.set(ws, tNow);
+
+        const rawBytes = Number(msg.bytesReceived);
+        if (!Number.isFinite(rawBytes) || rawBytes < 0) return;
+        const totalBytes = Math.max(1, record.size);
+        const bytesReceived = Math.min(totalBytes, Math.round(rawBytes));
+        const percent = Math.min(100, Math.max(0, Math.round((bytesReceived / totalBytes) * 100)));
+        const speedRaw = Number(msg.speedBps);
+        const speedBps = Number.isFinite(speedRaw) && speedRaw >= 0
+          ? Math.min(10_000_000_000, Math.round(speedRaw))
+          : 0;
+        const etaRaw = Number(msg.etaSeconds);
+        const etaSeconds = Number.isFinite(etaRaw) && etaRaw >= 0
+          ? Math.min(86400, Math.round(etaRaw))
+          : 0;
+        const device = sanitizeText(msg.device, record.lastReceiverDevice || 'Receiver', 48);
+
+        const progress: TransferProgressPayload = {
+          code: room,
+          percent,
+          bytesReceived,
+          totalBytes,
+          speedBps,
+          etaSeconds,
+          device,
+          updatedAt: tNow,
+        };
+        record.downloadProgress = progress;
+        broadcastTransfer(room, {
+          type: 'transfer:progress',
+          progress,
+        });
         return;
       }
 

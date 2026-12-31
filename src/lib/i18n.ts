@@ -7,6 +7,7 @@ export interface Copy {
   navSend: string;
   navScan: string;
   navHistory: string;
+  navDashboard: string;
   installApp: string;
   installIOS: string;
   // Bootloader
@@ -91,6 +92,36 @@ export interface Copy {
   e2eeDecryptBtn: string;
   e2eeServerBlindLabel: string;
   e2eeUnavailable: string;
+  airGapLabel: string;
+  airGapDesc: string;
+  airGapBadge: string;
+  airGapPinRequired: string;
+  airGapStartBtn: string;
+  airGapFallbackNote: string;
+  airGapReadyTitle: string;
+  airGapZeroServerNote: string;
+  airGapReceivingTitle: string;
+  airGapAllFramesCaptured: string;
+  fileRevokedDesc: string;
+  blurProtectLabel: string;
+  blurProtectDesc: string;
+  blurProtectBadge: string;
+  blurOverlayTitle: string;
+  blurOverlayDesc: string;
+  blurToggleBtn: string;
+  resumeAvailableTitle: string;
+  resumeAvailableDesc: string;
+  resumeBtn: string;
+  startOverBtn: string;
+  pauseDownloadBtn: string;
+  downloadPausedDesc: string;
+  readReceiptOpened: string;
+  readReceiptDestroyed: string;
+  readReceiptWaiting: string;
+  recipientProgressLabel: string;
+  remainingLabel: string;
+  calculatingEta: string;
+  selfDestructTimerLabel: string;
   expiryLabel: string;
   expiryOneDownload: string;
   expiry10m: string;
@@ -210,6 +241,7 @@ export const COPY: Record<Language, Copy> = {
     navSend: 'بھیجیں',
     navScan: 'سکین کریں',
     navHistory: 'ہسٹری',
+    navDashboard: 'ڈیش بورڈ',
     installApp: 'ایپ انسٹال',
     installIOS: 'آئی فون ایپ',
     bootCalibrating: 'میٹرکس کی تیاری جاری ہے',
@@ -292,6 +324,36 @@ export const COPY: Record<Language, Copy> = {
     e2eeDecryptBtn: 'ڈکرپٹ اور کھولیں',
     e2eeServerBlindLabel: 'انکرپٹڈ فائل (نام اور مواد سرور سے مخفی)',
     e2eeUnavailable: 'اس براؤزر میں انکرپشن دستیاب نہیں۔',
+    airGapLabel: 'زیرو سرور اینیمیٹڈ کیو آر',
+    airGapDesc: 'چھوٹی PDF (~3 KB تک کمپریسڈ) کو سیدھا اینیمیٹڈ کیو آر فریمز میں بھیجیں — سرور اپلوڈ بالکل نہیں۔',
+    airGapBadge: 'زیرو سرور · آف لائن',
+    airGapPinRequired: 'اینیمیٹڈ کیو آر انکرپٹ کرنے کے لیے 4–6 ہندسوں کا پن کوڈ ضروری ہے۔',
+    airGapStartBtn: 'اینیمیٹڈ کیو آر شروع کریں',
+    airGapFallbackNote: 'کمپریس ہونے کے بعد فائل ~3 KB سے بڑی ہے — خودکار طور پر سرور اپلوڈ پر سوئچ ہو گئی۔',
+    airGapReadyTitle: 'اینیمیٹڈ کیو آر چل رہا ہے',
+    airGapZeroServerNote: '0 بائٹس سرور پر بھیجے گئے — ڈیٹا صرف کیو آر فریمز میں ہے۔',
+    airGapReceivingTitle: 'اینیمیٹڈ کیو آر فریمز وصول ہو رہے ہیں',
+    airGapAllFramesCaptured: 'تمام فریمز موصول ہو گئے! فائل کھولنے کے لیے پن کوڈ درج کریں۔',
+    fileRevokedDesc: 'بھیجنے والے نے یہ لنک منسوخ کر دیا ہے۔',
+    blurProtectLabel: 'سکرین شاٹ تحفظ (بلر اوورلے)',
+    blurProtectDesc: 'ونڈو یا ایپ چھوڑتے ہی حساس دستاویز کا پریویو فوراً بلر ہو جائے گا۔',
+    blurProtectBadge: 'پریویو شیلڈ',
+    blurOverlayTitle: 'سکرین غیر فعال ہونے پر مواد چھپا دیا گیا',
+    blurOverlayDesc: 'دستاویز دیکھنے کے لیے ایپ پر واپس آئیں یا یہاں ٹیپ کریں۔',
+    blurToggleBtn: 'بلر شیلڈ',
+    resumeAvailableTitle: 'ادھورا ڈاؤنلوڈ ملا',
+    resumeAvailableDesc: 'اس ڈیوائس پر محفوظ — جہاں سے رکا وہیں سے جاری رکھیں۔',
+    resumeBtn: 'دوبارہ شروع کریں',
+    startOverBtn: 'شروع سے کریں',
+    pauseDownloadBtn: 'روکیں',
+    downloadPausedDesc: 'کنکشن رک گیا یا موقوف کیا گیا — پیش رفت محفوظ ہے، دوبارہ جاری رکھیں۔',
+    readReceiptOpened: 'وصول کنندہ نے آپ کی فائل کھولی',
+    readReceiptDestroyed: 'آپ کی فائل کھلنے کے بعد حذف ہو گئی',
+    readReceiptWaiting: 'لائیو ریڈ رسید فعال ہے',
+    recipientProgressLabel: 'وصول کنندہ ڈاؤنلوڈ کر رہا ہے',
+    remainingLabel: 'باقی',
+    calculatingEta: 'وقت کا اندازہ لگایا جا رہا ہے…',
+    selfDestructTimerLabel: 'خودکار حذف کا وقت',
     expiryLabel: 'لنک کب ختم ہو',
     expiryOneDownload: '1 ڈاؤنلوڈ',
     expiry10m: '10 منٹ',
@@ -409,6 +471,7 @@ export const COPY: Record<Language, Copy> = {
     navSend: 'Send',
     navScan: 'Scan',
     navHistory: 'History',
+    navDashboard: 'Dashboard',
     installApp: 'Install App',
     installIOS: 'iOS App',
     bootCalibrating: 'Calibrating QR matrix',
@@ -491,6 +554,36 @@ export const COPY: Record<Language, Copy> = {
     e2eeDecryptBtn: 'Decrypt & unlock',
     e2eeServerBlindLabel: 'Encrypted file (contents & name hidden from server)',
     e2eeUnavailable: 'Encryption is not supported in this browser.',
+    airGapLabel: 'Zero-server animated QR',
+    airGapDesc: 'Embed small PDFs (~3 KB compressed) directly inside cycling QR frames with zero server upload.',
+    airGapBadge: 'Zero-server · Offline',
+    airGapPinRequired: 'Enter a 4–6 digit PIN to encrypt the animated QR sequence.',
+    airGapStartBtn: 'Start Animated QR',
+    airGapFallbackNote: 'Compressed size exceeded ~3 KB — switching to encrypted server upload instead.',
+    airGapReadyTitle: 'Animated QR playing',
+    airGapZeroServerNote: '0 bytes uploaded to server — data lives solely in the QR frames.',
+    airGapReceivingTitle: 'Capturing animated QR frames',
+    airGapAllFramesCaptured: 'All frames captured! Enter the sender PIN to decrypt and save.',
+    fileRevokedDesc: 'This transfer link has been revoked by the sender.',
+    blurProtectLabel: 'Screenshot shield (blur on focus loss)',
+    blurProtectDesc: 'Blurs document previews instantly whenever the recipient switches apps or blurs the window.',
+    blurProtectBadge: 'Blur shield',
+    blurOverlayTitle: 'Content hidden while unfocused',
+    blurOverlayDesc: 'Return to this window or tap below to reveal the sensitive preview.',
+    blurToggleBtn: 'Blur shield',
+    resumeAvailableTitle: 'Paused download found',
+    resumeAvailableDesc: 'Saved locally — pick up right where your connection left off.',
+    resumeBtn: 'Resume download',
+    startOverBtn: 'Start over',
+    pauseDownloadBtn: 'Pause',
+    downloadPausedDesc: 'Connection paused or dropped — progress is saved in browser storage and ready to resume.',
+    readReceiptOpened: 'Your file was opened at',
+    readReceiptDestroyed: 'and destroyed.',
+    readReceiptWaiting: 'Live read receipt armed',
+    recipientProgressLabel: 'Recipient is',
+    remainingLabel: 'remaining',
+    calculatingEta: 'estimating time…',
+    selfDestructTimerLabel: 'Self-destruct countdown',
     expiryLabel: 'Link expires after',
     expiryOneDownload: '1 download',
     expiry10m: '10 min',

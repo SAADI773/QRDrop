@@ -3,6 +3,7 @@ import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  BarChart3,
   History,
   Home,
   Languages,
@@ -28,6 +29,7 @@ import { ScanView } from './components/ScanView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { AuthPopupModal, AuthView } from './components/AuthView.tsx';
 import { AdminPanel } from './components/AdminPanel.tsx';
+import { AnalyticsView } from './components/AnalyticsView.tsx';
 import { DEFAULT_QR_DESIGN } from './components/StyledQrCode.tsx';
 import type { QrDesignConfig } from './components/StyledQrCode.tsx';
 import type {
@@ -347,6 +349,7 @@ export default function App() {
     { id: 'history', label: t.navHistory },
     ...(authUser
       ? [
+          { id: 'dashboard' as ActiveTab, label: t.navDashboard },
           authUser.role === 'admin'
             ? { id: 'admin' as ActiveTab, label: isUr ? 'ایڈمن' : 'Admin' }
             : { id: 'auth' as ActiveTab, label: authUser.name.split(' ')[0] },
@@ -503,6 +506,21 @@ export default function App() {
                   onSettingsChanged={fetchAuthStatus}
                 />
               </motion.div>
+            ) : activeTab === 'dashboard' ? (
+              <motion.div
+                key="tab-dashboard"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              >
+                <AnalyticsView
+                  lang={lang}
+                  authUser={authUser}
+                  authToken={authToken}
+                  onOpenAuth={() => setAuthModalOpen(true)}
+                />
+              </motion.div>
             ) : activeTab === 'auth' || (activeTab === 'admin' && authUser?.role !== 'admin') ? (
               <motion.div
                 key="tab-auth"
@@ -521,6 +539,7 @@ export default function App() {
                   onUserUpdated={handleUserUpdated}
                   onLogout={handleLogout}
                   onOpenAdmin={() => handleNavigate('admin')}
+                  onOpenDashboard={() => handleNavigate('dashboard')}
                   onRefreshStatus={fetchAuthStatus}
                   theme={theme}
                   onToggleTheme={handleToggleTheme}
@@ -608,15 +627,27 @@ export default function App() {
                       <h2 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
                         {t.recentSidebarTitle}
                       </h2>
-                      {history.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => handleNavigate('history')}
-                          className="text-xs font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:underline whitespace-nowrap"
-                        >
-                          {t.viewAllHistory}
-                        </button>
-                      )}
+                      <div className="flex items-center gap-3">
+                        {authUser && (
+                          <button
+                            type="button"
+                            onClick={() => handleNavigate('dashboard')}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] whitespace-nowrap"
+                          >
+                            <BarChart3 className="h-3.5 w-3.5" />
+                            <span>{t.navDashboard}</span>
+                          </button>
+                        )}
+                        {history.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleNavigate('history')}
+                            className="text-xs font-semibold text-[#1D4ED8] dark:text-[#60A5FA] hover:underline whitespace-nowrap"
+                          >
+                            {t.viewAllHistory}
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {recentSidebarItems.length === 0 ? (
@@ -715,6 +746,10 @@ export default function App() {
           onOpenAdmin={() => {
             setAuthModalOpen(false);
             handleNavigate('admin');
+          }}
+          onOpenDashboard={() => {
+            setAuthModalOpen(false);
+            handleNavigate('dashboard');
           }}
           onRefreshStatus={fetchAuthStatus}
           theme={theme}

@@ -1,16 +1,44 @@
-import { useEffect, useRef } from 'react';
-import type { TransferInfo, WSServerMessage } from '../types.ts';
+import { useCallback, useEffect, useRef } from 'react';
+import type {
+  TransferInfo,
+  TransferProgressPayload,
+  TransferReadReceiptPayload,
+  WSServerMessage,
+} from '../types.ts';
 
 interface Options {
   code: string | null;
   onUpdate: (transfer: TransferInfo) => void;
+  onProgress?: (progress: TransferProgressPayload) => void;
+  onReadReceipt?: (receipt: TransferReadReceiptPayload) => void;
   onNotFound?: () => void;
 }
 
-export function useTransferSocket({ code, onUpdate, onNotFound }: Options): void {
+export interface ProgressReport {
+  bytesReceived: number;
+  totalBytes: number;
+  speedBps: number;
+  etaSeconds: number;
+  device: string;
+}
+
+export function useTransferSocket({
+  code,
+  onUpdate,
+  onProgress,
+  onReadReceipt,
+  onNotFound,
+}: Options): { sendProgress: (report: ProgressReport) => void } {
   const onUpdateRef = useRef(onUpdate);
+  const onProgressRef = useRef(onProgress);
+  const onReadReceiptRef = useRef(onReadReceipt);
   const onNotFoundRef = useRef(onNotFound);
+  const wsRef = useRef<WebSocket | null>(null);
+  const lastSentProgressRef = useRef<number>(0);
+
   onUpdateRef.current = onUpdate;
+  onProgressRef.current = onProgress;
+  onReadReceiptRef.current = onReadReceipt;
   onNotFoundRef.current = onNotFound;
 
   useEffect(() => {
@@ -30,10 +58,13 @@ export function useTransferSocket({ code, onUpdate, onNotFound }: Options): void
           onNotFoundRef.current?.();
           return;
         }
-        if (res.ok) {
-          const data = (await res.json()) as { transfer: TransferInfo };
+        if (res.ok || res.status === 410) {
+          const data = (await res.json()) as { transfer?: TransferInfo };
           if (!cancelled && data.transfer) {
             onUpdateRef.current(data.transfer);
+            if (data.transfer.downloadProgress) {
+              onProgressRef.current?.(data.transfer.downloadProgress);
+            }
           }
         }
       } catch {
@@ -48,6 +79,7 @@ export function useTransferSocket({ code, onUpdate, onNotFound }: Options): void
 
       try {
         ws = new WebSocket(url);
+        wsRef.current = ws;
       } catch {
         scheduleReconnect();
         return;
@@ -73,12 +105,22 @@ export function useTransferSocket({ code, onUpdate, onNotFound }: Options): void
         }
         if (msg.type === 'transfer:state' || msg.type === 'transfer:updated') {
           onUpdateRef.current(msg.transfer);
+          if (msg.transfer.downloadProgress) {
+            onProgressRef.current?.(msg.transfer.downloadProgress);
+          }
+        } else if (msg.type === 'transfer:progress') {
+          onProgressRef.current?.(msg.progress);
+        } else if (msg.type === 'transfer:read_receipt') {
+          onReadReceiptRef.current?.(msg.receipt);
         } else if (msg.type === 'transfer:not_found') {
           onNotFoundRef.current?.();
         }
       };
 
       ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
         if (pingTimer) {
           clearInterval(pingTimer);
           pingTimer = null;
@@ -120,10 +162,38 @@ export function useTransferSocket({ code, onUpdate, onNotFound }: Options): void
       document.removeEventListener('visibilitychange', handleVisibility);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (pingTimer) clearInterval(pingTimer);
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
       if (ws) {
         ws.onclose = null;
         ws.close();
       }
     };
   }, [code]);
+
+  const sendProgress = useCallback((report: ProgressReport) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    const isComplete = report.bytesReceived >= report.totalBytes;
+    if (!isComplete && now - lastSentProgressRef.current < 400) return;
+    lastSentProgressRef.current = now;
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'download:progress',
+          bytesReceived: report.bytesReceived,
+          totalBytes: report.totalBytes,
+          speedBps: report.speedBps,
+          etaSeconds: report.etaSeconds,
+          device: report.device,
+        }),
+      );
+    } catch {
+      // Ignore transient socket send failures
+    }
+  }, []);
+
+  return { sendProgress };
 }
