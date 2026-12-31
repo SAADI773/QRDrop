@@ -1,19 +1,23 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Check } from 'lucide-react';
 
 // Deterministic 9x9 QR matrix layout: true = active module
-// Top-left, top-right, bottom-left 3x3 finder zones + curated symmetric data pattern
 const MATRIX_SIZE = 9;
 
 interface CellMeta {
   row: number;
   col: number;
   isFinder: boolean;
+  isFinderCore: boolean;
   isDataOn: boolean;
-  orderIndex: number; // radial/spiral activation threshold 0..1
-  scatterX: number;
-  scatterY: number;
+  orderIndex: number;
+  generation: number; // 0 = seed center, 1 = quad split, 2 = 16-cell split, 3 = full matrix
+  parentX: number; // normalized -1..1 offset of division parent
+  parentY: number;
+  particleAngle: number;
+  particleCurve: number;
+  particleDelay: number;
 }
 
 const DATA_PATTERN: readonly string[] = [
@@ -39,34 +43,49 @@ function buildMatrixCells(): CellMeta[] {
       const inTR = r < 3 && c >= MATRIX_SIZE - 3;
       const inBL = r >= MATRIX_SIZE - 3 && c < 3;
       const isFinder = inTL || inTR || inBL;
+      const isFinderCore = (r === 1 && c === 1) || (r === 1 && c === 7) || (r === 7 && c === 1);
       const isDataOn = DATA_PATTERN[r][c] === '1';
 
-      // Deterministic pseudo-random scatter vector for boot assembly
-      const hash = Math.sin((r + 1) * 12.9898 + (c + 1) * 78.233) * 43758.5453;
+      const dx = c - center;
+      const dy = r - center;
+      const dist = Math.hypot(dx, dy);
+
+      // Fractal division generation based on distance from seed center
+      let generation = 3;
+      if (r === 4 && c === 4) generation = 0;
+      else if (dist <= 1.6) generation = 1;
+      else if (dist <= 3.1) generation = 2;
+
+      // Slight radial parent bias so cells visibly split outward from the center seed
+      const nx = dist > 0 ? dx / dist : 0;
+      const ny = dist > 0 ? dy / dist : 0;
+      const hash = Math.sin((r + 1) * 19.13 + (c + 1) * 73.71) * 43758.5453;
       const frac = hash - Math.floor(hash);
-      const angle = frac * Math.PI * 2;
-      const dist = 36 + (frac * 64);
 
       const cell: CellMeta = {
         row: r,
         col: c,
         isFinder,
+        isFinderCore,
         isDataOn,
         orderIndex: 0,
-        scatterX: Math.cos(angle) * dist,
-        scatterY: Math.sin(angle) * dist,
+        generation,
+        parentX: nx * 0.55,
+        parentY: ny * 0.55,
+        particleAngle: Math.atan2(dy, dx),
+        particleCurve: (frac - 0.5) * 1.4,
+        particleDelay: frac * 0.14,
       };
       cells.push(cell);
       if (isDataOn) activeIndices.push(cells.length - 1);
     }
   }
 
-  // Sort active cells by distance from center + gentle diagonal bias for organic wave
   activeIndices.sort((a, b) => {
     const ca = cells[a];
     const cb = cells[b];
-    const da = Math.hypot(ca.row - center, ca.col - center) + (ca.row + ca.col) * 0.14;
-    const db = Math.hypot(cb.row - center, cb.col - center) + (cb.row + cb.col) * 0.14;
+    const da = Math.hypot(ca.row - center, ca.col - center) + (ca.row + ca.col) * 0.12;
+    const db = Math.hypot(cb.row - center, cb.col - center) + (cb.row + cb.col) * 0.12;
     return da - db;
   });
 
@@ -79,15 +98,55 @@ function buildMatrixCells(): CellMeta[] {
 
 const MATRIX_CELLS = buildMatrixCells();
 
+function clamp01(v: number): number {
+  return Math.max(0, Math.min(1, v));
+}
+
+function easeOutBack(t: number): number {
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+}
+
+function easeInCubic(t: number): number {
+  return t * t * t;
+}
+
+function easeOutCubic(t: number): number {
+  return 1 - Math.pow(1 - t, 3);
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
 interface BootMatrixLoaderProps {
   visible: boolean;
-  onComplete: () => void;
+  onComplete: (mode?: 'natural' | 'skip') => void;
   labelCalibrating: string;
   labelReady: string;
   skipLabel: string;
   brandName: string;
 }
 
+/**
+ * 60fps Fractal QR Splash -> Finder Lock-In -> Dissolve-into-Camera-Lens animation.
+ * Strictly capped at <= 2.0s so it never blocks the user.
+ */
 export function BootMatrixLoader({
   visible,
   onComplete,
@@ -97,218 +156,277 @@ export function BootMatrixLoader({
   brandName,
 }: BootMatrixLoaderProps) {
   const prefersReducedMotion = useReducedMotion();
-  const [progress, setProgress] = useState(0);
-  const [phase, setPhase] = useState<'assemble' | 'lock' | 'open'>('assemble');
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const completedRef = useRef(false);
+  const [phase, setPhase] = useState<'divide' | 'lock' | 'dissolve'>('divide');
 
   useEffect(() => {
     if (!visible) return;
-    setProgress(0);
-    setPhase('assemble');
+    completedRef.current = false;
+    setPhase('divide');
+
+    const finish = (mode: 'natural' | 'skip') => {
+      if (completedRef.current) return;
+      completedRef.current = true;
+      onComplete(mode);
+    };
+
+    // Safety cap: never block the user beyond 2.0s
+    const hardTimeout = setTimeout(() => finish('natural'), 1950);
 
     if (prefersReducedMotion) {
-      setProgress(100);
       setPhase('lock');
-      const doneTimer = setTimeout(() => {
-        onComplete();
-      }, 320);
-      return () => clearTimeout(doneTimer);
+      const doneTimer = setTimeout(() => finish('natural'), 320);
+      return () => {
+        clearTimeout(hardTimeout);
+        clearTimeout(doneTimer);
+      };
     }
 
-    const durationMs = 1450;
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx) {
+      return () => clearTimeout(hardTimeout);
+    }
+
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const size = 320;
+    canvas.width = size * dpr;
+    canvas.height = size * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const cx = size / 2;
+    const cy = size / 2;
+    const gridSpan = 168;
+    const step = gridSpan / MATRIX_SIZE;
+    const cellBase = step * 0.82;
+    const gridLeft = cx - gridSpan / 2;
+    const gridTop = cy - gridSpan / 2;
+
+    const totalMs = 1480;
     const start = performance.now();
     let rafId = 0;
-    let lockTimer: ReturnType<typeof setTimeout> | null = null;
-    let openTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastPhase: 'divide' | 'lock' | 'dissolve' = 'divide';
 
-    const frame = (now: number) => {
+    const renderFrame = (now: number) => {
       const elapsed = now - start;
-      const t = Math.min(1, elapsed / durationMs);
-      // Smooth custom ease-out-quart progression
-      const eased = 1 - Math.pow(1 - t, 3.2);
-      const nextPct = Math.round(eased * 100);
-      setProgress(nextPct);
+      const p = clamp01(elapsed / totalMs);
 
-      if (t < 1) {
-        rafId = requestAnimationFrame(frame);
+      const nextPhase: 'divide' | 'lock' | 'dissolve' =
+        p < 0.44 ? 'divide' : p < 0.64 ? 'lock' : 'dissolve';
+      if (nextPhase !== lastPhase) {
+        lastPhase = nextPhase;
+        setPhase(nextPhase);
+      }
+
+      ctx.clearRect(0, 0, size, size);
+
+      // Phase windows
+      // Divide: 0.00 -> 0.44 (single square -> 4 -> 16 -> full 9x9 matrix)
+      // Lock:   0.44 -> 0.64 (finder corners snap & flash cobalt lock brackets)
+      // Dissolve: 0.64 -> 1.00 (cells become particles spiraling into camera lens)
+      const dissolveT = p > 0.64 ? clamp01((p - 0.64) / 0.36) : 0;
+      const lockT = p > 0.42 ? clamp01((p - 0.42) / 0.2) : 0;
+
+      // Subtle optical aperture ring behind matrix during lock & dissolve
+      if (lockT > 0) {
+        const ringAlpha =
+          p < 0.64
+            ? 0.25 * easeOutCubic(lockT)
+            : 0.25 + 0.65 * Math.sin(clamp01(dissolveT * 1.15) * Math.PI);
+        const lensRadius =
+          p < 0.64
+            ? 108 - 18 * easeOutCubic(lockT)
+            : 90 - 66 * easeInCubic(clamp01(dissolveT * 1.25));
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(8, lensRadius), 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(96, 165, 250, ${Math.max(0, ringAlpha).toFixed(3)})`;
+        ctx.lineWidth = p > 0.64 ? 3 : 1.75;
+        ctx.stroke();
+
+        // Inner lens iris blades glow when particles converge
+        if (dissolveT > 0.25) {
+          const coreGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 38 * (1 - dissolveT * 0.4));
+          coreGrad.addColorStop(0, `rgba(96, 165, 250, ${(0.85 * Math.sin(dissolveT * Math.PI)).toFixed(3)})`);
+          coreGrad.addColorStop(0.5, `rgba(29, 78, 216, ${(0.4 * Math.sin(dissolveT * Math.PI)).toFixed(3)})`);
+          coreGrad.addColorStop(1, 'rgba(29, 78, 216, 0)');
+          ctx.fillStyle = coreGrad;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 42, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Draw corner finder lock-in brackets
+      if (lockT > 0 && dissolveT < 0.65) {
+        const bracketAlpha = easeOutCubic(lockT) * (1 - clamp01(dissolveT / 0.55));
+        const offset = (1 - easeOutBack(Math.min(1, lockT * 1.15))) * 16;
+        const pad = 10 + offset;
+        const arm = 22;
+        const l = gridLeft - pad;
+        const r = gridLeft + gridSpan + pad;
+        const t = gridTop - pad;
+        const b = gridTop + gridSpan + pad;
+        ctx.save();
+        ctx.strokeStyle = `rgba(96, 165, 250, ${bracketAlpha.toFixed(3)})`;
+        ctx.lineWidth = 3;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        const corners: [number, number, number, number][] = [
+          [l, t, 1, 1],
+          [r, t, -1, 1],
+          [l, b, 1, -1],
+          [r, b, -1, -1],
+        ];
+        for (const [x, y, sx, sy] of corners) {
+          ctx.beginPath();
+          ctx.moveTo(x + sx * arm, y);
+          ctx.lineTo(x, y);
+          ctx.lineTo(x, y + sy * arm);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Draw cells: single seed square -> fractal multiplication -> lock snap -> dissolve vortex
+      for (const cell of MATRIX_CELLS) {
+        if (!cell.isDataOn) continue;
+
+        const targetX = gridLeft + cell.col * step + step / 2;
+        const targetY = gridTop + cell.row * step + step / 2;
+
+        // Generation start/end windows during 0..0.44
+        const genStart = cell.generation * 0.085;
+        const genEnd = genStart + 0.16;
+        const spawnT = clamp01((p - genStart) / (genEnd - genStart));
+        if (spawnT <= 0) continue;
+
+        const spawnEase = easeOutBack(spawnT);
+        let drawX = cx + (targetX - cx) * spawnEase;
+        let drawY = cy + (targetY - cy) * spawnEase;
+        let scale = cell.generation === 0 ? 1.5 - 0.5 * easeOutCubic(spawnT) : 0.28 + 0.72 * spawnEase;
+        let alpha = easeOutCubic(spawnT);
+        let radius = cellBase * 0.2;
+
+        // Crisp finder snap-in bounce at 0.44..0.60
+        if (cell.isFinder && lockT > 0 && dissolveT === 0) {
+          const snapPulse = Math.sin(clamp01(lockT * 1.4) * Math.PI);
+          scale *= 1 + 0.16 * snapPulse;
+        }
+
+        // Particle dissolve spiraling inward to camera lens
+        if (dissolveT > 0) {
+          const localD = clamp01((dissolveT - cell.particleDelay) / (1 - cell.particleDelay));
+          const inward = easeInCubic(localD);
+          const swirlAngle = cell.particleAngle + cell.particleCurve * localD * 1.8;
+          const startDist = Math.hypot(targetX - cx, targetY - cy);
+          const burstDist = Math.sin(localD * Math.PI) * 18;
+          const currentDist = Math.max(0, (startDist + burstDist) * (1 - inward));
+          drawX = cx + Math.cos(swirlAngle) * currentDist;
+          drawY = cy + Math.sin(swirlAngle) * currentDist;
+          scale *= 1 - 0.78 * inward;
+          radius = cellBase * (0.2 + 0.35 * localD);
+          alpha *= 1 - clamp01((localD - 0.68) / 0.32);
+        }
+
+        const w = cellBase * Math.max(0.08, scale);
+        ctx.save();
+        ctx.globalAlpha = clamp01(alpha);
+        if (cell.isFinderCore || (cell.isFinder && lockT > 0.25)) {
+          ctx.fillStyle = dissolveT > 0.25 ? '#93C5FD' : '#3B82F6';
+        } else if (cell.isFinder) {
+          ctx.fillStyle = '#60A5FA';
+        } else {
+          ctx.fillStyle = '#F8FAFC';
+        }
+        drawRoundedRect(ctx, drawX - w / 2, drawY - w / 2, w, w, radius * Math.max(0.2, scale));
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Final iris flash at lens center
+      if (dissolveT > 0.72) {
+        const flashT = clamp01((dissolveT - 0.72) / 0.28);
+        const flashR = 14 + flashT * 180;
+        ctx.save();
+        const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, flashR);
+        grad.addColorStop(0, `rgba(255, 255, 255, ${(0.9 * (1 - flashT * 0.5)).toFixed(3)})`);
+        grad.addColorStop(0.35, `rgba(96, 165, 250, ${(0.55 * (1 - flashT)).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(11, 15, 23, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, flashR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      if (p < 1) {
+        rafId = requestAnimationFrame(renderFrame);
       } else {
-        setPhase('lock');
-        lockTimer = setTimeout(() => {
-          setPhase('open');
-          openTimer = setTimeout(() => {
-            onComplete();
-          }, 520);
-        }, 280);
+        finish('natural');
       }
     };
 
-    rafId = requestAnimationFrame(frame);
+    rafId = requestAnimationFrame(renderFrame);
 
     return () => {
+      clearTimeout(hardTimeout);
       cancelAnimationFrame(rafId);
-      if (lockTimer) clearTimeout(lockTimer);
-      if (openTimer) clearTimeout(openTimer);
     };
   }, [visible, onComplete, prefersReducedMotion]);
 
-  const phaseText = useMemo(() => {
-    if (phase === 'lock' || phase === 'open') return labelReady;
-    return labelCalibrating;
-  }, [phase, labelCalibrating, labelReady]);
-
-  const ratio = progress / 100;
+  const statusText = phase === 'divide' ? labelCalibrating : labelReady;
 
   return (
     <AnimatePresence>
       {visible && (
         <motion.div
           key="qrdrop-bootloader"
-          className="fixed inset-0 z-[100] flex items-center justify-center overflow-hidden"
+          className="fixed inset-0 z-[100] flex flex-col items-center justify-center overflow-hidden bg-[#0B0F17]"
           initial={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.25 }}
+          exit={{ opacity: 0, scale: 1.06 }}
+          transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
           aria-live="polite"
           aria-label="Loading QR Drop"
         >
-          {/* Upper precision shutter curtain */}
-          <motion.div
-            className="absolute inset-x-0 top-0 h-1/2 bg-[#0B0F17]"
-            initial={{ y: '0%' }}
-            animate={{ y: phase === 'open' ? '-100%' : '0%' }}
-            transition={{ duration: 0.55, ease: [0.76, 0, 0.24, 1] }}
-          />
-          {/* Lower precision shutter curtain */}
-          <motion.div
-            className="absolute inset-x-0 bottom-0 h-1/2 bg-[#0B0F17]"
-            initial={{ y: '0%' }}
-            animate={{ y: phase === 'open' ? '100%' : '0%' }}
-            transition={{ duration: 0.55, ease: [0.76, 0, 0.24, 1] }}
-          />
-
-          {/* Center seam cobalt flash when curtains split */}
-          <motion.div
-            className="pointer-events-none absolute inset-x-0 top-1/2 h-[2px] -translate-y-1/2 bg-[#3B82F6]"
-            initial={{ scaleX: 0, opacity: 0 }}
-            animate={{
-              scaleX: phase === 'lock' ? 1 : phase === 'open' ? 1.1 : 0,
-              opacity: phase === 'lock' ? 0.95 : phase === 'open' ? 0 : 0,
-            }}
-            transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-          />
-
           {/* Skip button */}
-          <motion.button
+          <button
             type="button"
-            onClick={onComplete}
-            animate={{ opacity: phase === 'open' ? 0 : 0.7 }}
-            whileHover={{ opacity: 1 }}
-            className="absolute top-6 right-6 z-20 min-h-[40px] rounded-lg px-3.5 py-2 text-xs font-medium text-[#CBD5E1] transition-colors hover:bg-white/10"
+            onClick={() => {
+              if (!completedRef.current) {
+                completedRef.current = true;
+                onComplete('skip');
+              }
+            }}
+            className="absolute top-6 right-6 z-20 min-h-[40px] rounded-lg px-3.5 py-2 text-xs font-medium text-[#CBD5E1] opacity-80 transition-opacity hover:bg-white/10 hover:opacity-100"
           >
             {skipLabel}
-          </motion.button>
+          </button>
 
-          {/* Center QR Matrix Assembly Core */}
-          <motion.div
-            className="relative z-10 flex flex-col items-center px-6 text-center"
-            animate={{
-              opacity: phase === 'open' ? 0 : 1,
-              scale: phase === 'open' ? 0.92 : phase === 'lock' ? 1.04 : 1,
-            }}
-            transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
-          >
-            {/* Outer optical frame + corner calibration brackets */}
-            <div className="relative p-5">
-              <motion.span
-                className="absolute left-0 top-0 h-5 w-5 border-l-2 border-t-2 border-[#3B82F6]"
-                initial={{ x: -12, y: -12, opacity: 0 }}
-                animate={{ x: 0, y: 0, opacity: 1 }}
-                transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-              />
-              <motion.span
-                className="absolute right-0 top-0 h-5 w-5 border-r-2 border-t-2 border-[#3B82F6]"
-                initial={{ x: 12, y: -12, opacity: 0 }}
-                animate={{ x: 0, y: 0, opacity: 1 }}
-                transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-              />
-              <motion.span
-                className="absolute bottom-0 left-0 h-5 w-5 border-b-2 border-l-2 border-[#3B82F6]"
-                initial={{ x: -12, y: 12, opacity: 0 }}
-                animate={{ x: 0, y: 0, opacity: 1 }}
-                transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-              />
-              <motion.span
-                className="absolute bottom-0 right-0 h-5 w-5 border-b-2 border-r-2 border-[#3B82F6]"
-                initial={{ x: 12, y: 12, opacity: 0 }}
-                animate={{ x: 0, y: 0, opacity: 1 }}
-                transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-              />
-
-              {/* 9x9 QR Matrix Grid */}
-              <div
-                className="relative grid gap-1.5"
-                style={{ gridTemplateColumns: `repeat(${MATRIX_SIZE}, minmax(0, 1fr))` }}
-                aria-hidden="true"
-              >
-                {MATRIX_CELLS.map((cell) => {
-                  const locked = cell.isDataOn && ratio >= cell.orderIndex * 0.9;
-                  return (
-                    <motion.span
-                      key={`${cell.row}-${cell.col}`}
-                      className="h-3 w-3 sm:h-3.5 sm:w-3.5 rounded-[3px]"
-                      initial={
-                        prefersReducedMotion
-                          ? { opacity: cell.isDataOn ? 1 : 0.08 }
-                          : {
-                              x: cell.isDataOn ? cell.scatterX : 0,
-                              y: cell.isDataOn ? cell.scatterY : 0,
-                              scale: cell.isDataOn ? 0.3 : 0.8,
-                              opacity: cell.isDataOn ? 0 : 0.08,
-                            }
-                      }
-                      animate={{
-                        x: locked || !cell.isDataOn ? 0 : cell.scatterX * (1 - ratio) * 0.65,
-                        y: locked || !cell.isDataOn ? 0 : cell.scatterY * (1 - ratio) * 0.65,
-                        scale: locked ? 1 : cell.isDataOn ? 0.55 : 0.85,
-                        opacity: locked ? 1 : cell.isDataOn ? 0.28 : 0.07,
-                        backgroundColor:
-                          phase === 'lock' || phase === 'open'
-                            ? cell.isFinder
-                              ? '#60A5FA'
-                              : cell.isDataOn
-                                ? '#FFFFFF'
-                                : '#1E293B'
-                            : locked
-                              ? cell.isFinder
-                                ? '#3B82F6'
-                                : '#E2E8F0'
-                              : '#334155',
-                      }}
-                      transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
-                    />
-                  );
-                })}
-
-                {/* Precision scanning laser bar */}
-                {!prefersReducedMotion && phase === 'assemble' && (
-                  <motion.span
-                    className="pointer-events-none absolute inset-x-0 h-[2px] rounded-full bg-[#60A5FA] shadow-[0_0_14px_rgba(96,165,250,0.85)]"
-                    initial={{ top: '0%', opacity: 0.9 }}
-                    animate={{ top: ['0%', '100%', '0%'] }}
-                    transition={{ duration: 1.35, repeat: Infinity, ease: 'easeInOut' }}
-                  />
-                )}
+          <div className="relative flex flex-col items-center px-6 text-center">
+            {prefersReducedMotion ? (
+              <div className="flex h-20 w-20 items-center justify-center rounded-2xl bg-[#1D4ED8] text-white">
+                <Check className="h-9 w-9" />
               </div>
-            </div>
+            ) : (
+              <canvas
+                ref={canvasRef}
+                className="h-[280px] w-[280px] sm:h-[320px] sm:w-[320px]"
+                aria-hidden="true"
+              />
+            )}
 
-            {/* Brand wordmark + live tabular counter */}
-            <div className="mt-7 flex items-center gap-3 text-white">
-              <span className="text-base font-bold tracking-tight">{brandName}</span>
-              <span className="h-3.5 w-px bg-white/25" aria-hidden="true" />
-              <span dir="ltr" className="font-mono text-base font-semibold text-[#60A5FA] tabular-nums">
-                {String(progress).padStart(3, '0')}%
-              </span>
-            </div>
-            <p className="mt-2 text-xs text-[#94A3B8]">{phaseText}</p>
-          </motion.div>
+            <motion.div
+              animate={{ opacity: phase === 'dissolve' ? 0 : 1, y: phase === 'dissolve' ? 8 : 0 }}
+              transition={{ duration: 0.25 }}
+              className="mt-2 flex flex-col items-center"
+            >
+              <span className="text-base font-bold tracking-tight text-white">{brandName}</span>
+              <p className="mt-1 text-xs text-[#94A3B8]">{statusText}</p>
+            </motion.div>
+          </div>
         </motion.div>
       )}
     </AnimatePresence>

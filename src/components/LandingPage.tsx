@@ -14,12 +14,14 @@ import {
   Upload,
 } from 'lucide-react';
 import type { Copy } from '../lib/i18n.ts';
-import type { ActiveTab, Language } from '../types.ts';
+import type { ActiveTab, Language, ThemeMode } from '../types.ts';
 import { MatrixTransferLoader } from './MatrixLoader.tsx';
+import { HeroQrIllustration } from './HeroQrIllustration.tsx';
 
 interface Props {
   t: Copy;
   lang: Language;
+  theme: ThemeMode;
   isSignedIn: boolean;
   onNavigate: (tab: ActiveTab) => void;
   onReplayBoot: () => void;
@@ -28,7 +30,7 @@ interface Props {
 
 const EASE_OUT: [number, number, number, number] = [0.16, 1, 0.3, 1];
 
-export function LandingPage({ t, lang, isSignedIn, onNavigate, onReplayBoot, onToggleLang }: Props) {
+export function LandingPage({ t, lang, theme, isSignedIn, onNavigate, onReplayBoot, onToggleLang }: Props) {
   const prefersReducedMotion = useReducedMotion();
   const [heroProgress, setHeroProgress] = useState(0);
   const [heroComplete, setHeroComplete] = useState(false);
@@ -197,7 +199,12 @@ export function LandingPage({ t, lang, isSignedIn, onNavigate, onReplayBoot, onT
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{ duration: 0.75, delay: 0.12, ease: EASE_OUT }}
         >
-          <div className="relative overflow-hidden rounded-3xl border border-[#E4E7EC] dark:border-[#232D3F] bg-white dark:bg-[#131926] p-5 sm:p-8">
+          <div className="relative overflow-hidden rounded-3xl border border-[#E4E7EC] dark:border-[#232D3F] bg-white/95 dark:bg-[#131926]/95 backdrop-blur-sm p-5 sm:p-8 space-y-5">
+            {/* Stylized Animated Hero QR Illustration */}
+            <div className="flex flex-col items-center justify-center pb-1">
+              <HeroQrIllustration theme={theme} className="h-36 w-36 sm:h-40 sm:w-40" />
+            </div>
+
             <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 sm:gap-5">
               {/* Sender Phone Frame */}
               <div className="rounded-2xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0B0F17] p-3.5 sm:p-4">

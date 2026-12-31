@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
+import { motion } from 'framer-motion';
 import jsQR from 'jsqr';
 import {
   Camera,
@@ -49,6 +50,7 @@ import type { ResumeDownloadRecord } from '../lib/resumeStore.ts';
 import { useTransferSocket } from '../hooks/useTransferSocket.ts';
 import { FileTypeIcon } from './FileTypeIcon.tsx';
 import { MatrixTransferLoader } from './MatrixLoader.tsx';
+import { TransferSkeleton } from './TransferSkeleton.tsx';
 import type { HistoryItem, TransferInfo } from '../types.ts';
 
 interface Props {
@@ -61,11 +63,22 @@ interface Props {
 
 export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onRecordHistory }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const viewfinderRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const scanLoopRef = useRef<number | null>(null);
+  const snapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const qrImageInputRef = useRef<HTMLInputElement>(null);
   const lastScanRef = useRef<number>(0);
+
+  const [detectedSnap, setDetectedSnap] = useState<{
+    leftPct: number;
+    topPct: number;
+    widthPct: number;
+    heightPct: number;
+    progress: number; // 0..100
+    kind: 'qr' | 'airgap';
+  } | null>(null);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
@@ -226,6 +239,10 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
       cancelAnimationFrame(scanLoopRef.current);
       scanLoopRef.current = null;
     }
+    if (snapTimerRef.current !== null) {
+      clearTimeout(snapTimerRef.current);
+      snapTimerRef.current = null;
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -233,6 +250,7 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    setDetectedSnap(null);
     setCameraActive(false);
     setTorchOn(false);
     setTorchSupported(false);
@@ -387,6 +405,37 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
                   inversionAttempts: 'attemptBoth',
                 });
                 if (decoded && decoded.data) {
+                  // Project jsQR corner coordinates into viewfinder % space (accounting for object-cover)
+                  const computeSnapBox = (progress: number, kind: 'qr' | 'airgap') => {
+                    const vf = viewfinderRef.current;
+                    const loc = decoded.location;
+                    const minX = Math.min(loc.topLeftCorner.x, loc.topRightCorner.x, loc.bottomLeftCorner.x, loc.bottomRightCorner.x);
+                    const maxX = Math.max(loc.topLeftCorner.x, loc.topRightCorner.x, loc.bottomLeftCorner.x, loc.bottomRightCorner.x);
+                    const minY = Math.min(loc.topLeftCorner.y, loc.topRightCorner.y, loc.bottomLeftCorner.y, loc.bottomRightCorner.y);
+                    const maxY = Math.max(loc.topLeftCorner.y, loc.topRightCorner.y, loc.bottomLeftCorner.y, loc.bottomRightCorner.y);
+                    if (!vf || vf.clientWidth === 0 || vf.clientHeight === 0) {
+                      return { leftPct: 26, topPct: 20, widthPct: 48, heightPct: 60, progress, kind };
+                    }
+                    const containerW = vf.clientWidth;
+                    const containerH = vf.clientHeight;
+                    const coverScale = Math.max(containerW / targetW, containerH / targetH);
+                    const offsetX = (containerW - targetW * coverScale) / 2;
+                    const offsetY = (containerH - targetH * coverScale) / 2;
+                    const pad = 12;
+                    const pxLeft = Math.max(8, minX * coverScale + offsetX - pad);
+                    const pxTop = Math.max(8, minY * coverScale + offsetY - pad);
+                    const pxRight = Math.min(containerW - 8, maxX * coverScale + offsetX + pad);
+                    const pxBottom = Math.min(containerH - 8, maxY * coverScale + offsetY + pad);
+                    return {
+                      leftPct: (pxLeft / containerW) * 100,
+                      topPct: (pxTop / containerH) * 100,
+                      widthPct: Math.max(18, ((pxRight - pxLeft) / containerW) * 100),
+                      heightPct: Math.max(22, ((pxBottom - pxTop) / containerH) * 100),
+                      progress,
+                      kind,
+                    };
+                  };
+
                   // 1. Check for Zero-Server Animated QR frame (QRA1:...)
                   const frame = parseAirGapFrame(decoded.data);
                   if (frame) {
@@ -410,6 +459,8 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
                         navigator.vibrate(25);
                       }
                     }
+                    const pct = Math.min(100, Math.round((state.chunks.size / state.total) * 100));
+                    setDetectedSnap(computeSnapBox(pct, 'airgap'));
                     if (state.chunks.size === state.total) {
                       const completed = {
                         sessionId: state.sessionId,
@@ -420,6 +471,7 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
                       setAirGapProgress(null);
                       setAirGapReady(completed);
                       setAirGapError(null);
+                      setDetectedSnap(null);
                       stopCamera();
                       if (typeof navigator.vibrate === 'function') {
                         navigator.vibrate([60, 40, 80]);
@@ -429,7 +481,17 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
                   } else {
                     const found = extractTransferCode(decoded.data);
                     if (found) {
-                      lookupTransfer(decoded.data, 'scan');
+                      // Snap frame + haptic tick + SVG decode ring fill before transition
+                      const rawPayload = decoded.data;
+                      if (typeof navigator.vibrate === 'function') {
+                        navigator.vibrate(35);
+                      }
+                      setDetectedSnap(computeSnapBox(100, 'qr'));
+                      if (snapTimerRef.current) clearTimeout(snapTimerRef.current);
+                      snapTimerRef.current = setTimeout(() => {
+                        setDetectedSnap(null);
+                        lookupTransfer(rawPayload, 'scan');
+                      }, 380);
                       return;
                     }
                   }
@@ -1074,6 +1136,11 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
     );
   }
 
+  // Geometry-matched morphing skeleton while loading transfer details
+  if (lookupLoading && !incoming) {
+    return <TransferSkeleton />;
+  }
+
   // Incoming File Receive Screen
   if (incoming) {
     const isDead =
@@ -1104,8 +1171,19 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
         }`;
 
     return (
-      <div className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-5 sm:p-7">
-        <div className="flex items-center justify-between gap-3 pb-4 border-b border-[#EEF0F4] dark:border-[#1E293B]">
+      <motion.div
+        key={`incoming-${incoming.code}`}
+        initial={{ opacity: 0, scale: 0.985 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+        className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-5 sm:p-7"
+      >
+        <motion.div
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.24, delay: 0.03 }}
+          className="flex items-center justify-between gap-3 pb-4 border-b border-[#EEF0F4] dark:border-[#1E293B]"
+        >
           <div>
             <div className="text-xs font-medium text-[#5B6678] dark:text-[#94A3B8]">
               {t.incomingTitle} · <span dir="ltr" className="font-mono tabular-nums">{formatCodeDisplay(incoming.code)}</span>
@@ -1115,10 +1193,15 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
             </h2>
           </div>
           <FileTypeIcon mimeType={effectiveMime} fileName={effectiveName} size="lg" />
-        </div>
+        </motion.div>
 
-        {/* Quiet unboxed metadata */}
-        <div className="mt-4 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
+        {/* Quiet unboxed metadata (staggered reveal) */}
+        <motion.div
+          initial={{ opacity: 0, y: 6 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.24, delay: 0.09 }}
+          className="mt-4 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm text-[#5B6678] dark:text-[#94A3B8] tabular-nums"
+        >
           <span>{ext}</span>
           <span aria-hidden="true">·</span>
           <span>{formatBytes(incoming.size)}</span>
@@ -1165,7 +1248,7 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
               </span>
             </>
           )}
-        </div>
+        </motion.div>
 
         {effectiveBundleFiles && effectiveBundleFiles.length > 1 && (
           <div className="mt-4 rounded-2xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0F1521] p-4">
@@ -1483,8 +1566,13 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
           </div>
         )}
 
-        {/* Action buttons */}
-        <div className="mt-6 flex flex-col sm:flex-row flex-wrap gap-3">
+        {/* Action buttons (staggered reveal) */}
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.25, delay: 0.15 }}
+          className="mt-6 flex flex-col sm:flex-row flex-wrap gap-3"
+        >
           {!isDead && !isPinLocked && !isKeyMissing && (
             <button
               type="button"
@@ -1570,8 +1658,8 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
             <QrCode className="h-4 w-4" />
             <span>{t.scanAnother}</span>
           </button>
-        </div>
-      </div>
+        </motion.div>
+      </motion.div>
     );
   }
 
@@ -1597,7 +1685,10 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
         />
 
         {/* Camera viewfinder container */}
-        <div className="relative mt-5 aspect-[4/3] sm:aspect-[16/10] w-full overflow-hidden rounded-2xl bg-[#0F172A]">
+        <div
+          ref={viewfinderRef}
+          className="relative mt-5 aspect-[4/3] sm:aspect-[16/10] w-full overflow-hidden rounded-2xl bg-[#0F172A]"
+        >
           <video
             ref={videoRef}
             playsInline
@@ -1607,15 +1698,76 @@ export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onR
 
           {cameraActive ? (
             <>
-              {/* Target alignment corners */}
+              {/* Subtle vignette + breathing viewfinder OR snapped QR frame with SVG decode ring */}
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25">
-                <div className="relative h-56 w-56 rounded-2xl">
-                  <span className="absolute left-0 top-0 h-8 w-8 rounded-tl-xl border-l-4 border-t-4 border-white" />
-                  <span className="absolute right-0 top-0 h-8 w-8 rounded-tr-xl border-r-4 border-t-4 border-white" />
-                  <span className="absolute bottom-0 left-0 h-8 w-8 rounded-bl-xl border-b-4 border-l-4 border-white" />
-                  <span className="absolute bottom-0 right-0 h-8 w-8 rounded-br-xl border-b-4 border-r-4 border-white" />
-                  <span className="animate-scanline absolute left-3 right-3 top-2 h-0.5 rounded-full bg-[#60A5FA]" />
-                </div>
+                {detectedSnap ? (
+                  <motion.div
+                    initial={{ scale: 1.18, opacity: 0.65 }}
+                    animate={{
+                      scale: 1,
+                      opacity: 1,
+                      left: `${detectedSnap.leftPct}%`,
+                      top: `${detectedSnap.topPct}%`,
+                      width: `${detectedSnap.widthPct}%`,
+                      height: `${detectedSnap.heightPct}%`,
+                    }}
+                    transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                    className="absolute rounded-2xl"
+                  >
+                    <span className="absolute left-0 top-0 h-7 w-7 rounded-tl-xl border-l-4 border-t-4 border-[#34D399]" />
+                    <span className="absolute right-0 top-0 h-7 w-7 rounded-tr-xl border-r-4 border-t-4 border-[#34D399]" />
+                    <span className="absolute bottom-0 left-0 h-7 w-7 rounded-bl-xl border-b-4 border-l-4 border-[#34D399]" />
+                    <span className="absolute bottom-0 right-0 h-7 w-7 rounded-br-xl border-b-4 border-r-4 border-[#34D399]" />
+                    {/* Circular SVG decode progress ring */}
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <svg viewBox="0 0 64 64" className="h-16 w-16 drop-shadow-md">
+                        <circle
+                          cx="32"
+                          cy="32"
+                          r="26"
+                          fill="rgba(15,23,42,0.55)"
+                          stroke="rgba(255,255,255,0.25)"
+                          strokeWidth="4"
+                        />
+                        <motion.circle
+                          cx="32"
+                          cy="32"
+                          r="26"
+                          fill="none"
+                          stroke={detectedSnap.kind === 'airgap' ? '#34D399' : '#60A5FA'}
+                          strokeWidth="4"
+                          strokeLinecap="round"
+                          transform="rotate(-90 32 32)"
+                          strokeDasharray={163.36}
+                          initial={{ strokeDashoffset: 163.36 }}
+                          animate={{
+                            strokeDashoffset: 163.36 * (1 - Math.min(100, Math.max(0, detectedSnap.progress)) / 100),
+                          }}
+                          transition={{ duration: 0.34, ease: [0.16, 1, 0.3, 1] }}
+                        />
+                        <text
+                          x="32"
+                          y="36"
+                          textAnchor="middle"
+                          fill="#FFFFFF"
+                          fontSize="12"
+                          fontWeight="700"
+                          fontFamily="JetBrains Mono, monospace"
+                        >
+                          {detectedSnap.progress}%
+                        </text>
+                      </svg>
+                    </div>
+                  </motion.div>
+                ) : (
+                  <div className="animate-viewfinder-breathe relative h-56 w-56 rounded-2xl">
+                    <span className="absolute left-0 top-0 h-8 w-8 rounded-tl-xl border-l-4 border-t-4 border-white/95" />
+                    <span className="absolute right-0 top-0 h-8 w-8 rounded-tr-xl border-r-4 border-t-4 border-white/95" />
+                    <span className="absolute bottom-0 left-0 h-8 w-8 rounded-bl-xl border-b-4 border-l-4 border-white/95" />
+                    <span className="absolute bottom-0 right-0 h-8 w-8 rounded-br-xl border-b-4 border-r-4 border-white/95" />
+                    <span className="animate-scanline absolute left-3 right-3 top-2 h-1 rounded-full bg-gradient-to-r from-transparent via-[#60A5FA] to-transparent shadow-[0_0_14px_rgba(96,165,250,0.85)]" />
+                  </div>
+                )}
               </div>
               <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-lg bg-black/65 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm">
                 {airGapProgress

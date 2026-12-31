@@ -23,6 +23,7 @@ import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { FileTypeIcon } from './components/FileTypeIcon.tsx';
 import { BootMatrixLoader } from './components/MatrixLoader.tsx';
+import { AmbientBackground } from './components/AmbientBackground.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
 import { SendView } from './components/SendView.tsx';
 import { ScanView } from './components/ScanView.tsx';
@@ -336,8 +337,11 @@ export default function App() {
     setShowBoot(true);
   }, []);
 
-  const handleBootComplete = useCallback(() => {
+  const handleBootComplete = useCallback((mode?: 'natural' | 'skip') => {
     setShowBoot(false);
+    if (mode === 'natural') {
+      setActiveTab('scan');
+    }
   }, []);
 
   const recentSidebarItems = history.slice(0, 4);
@@ -361,7 +365,8 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#0B0F17] text-[#0F172A] dark:text-[#F1F5F9] transition-colors">
+      <div className="relative min-h-screen bg-[#F7F8FA] dark:bg-[#0B0F17] text-[#0F172A] dark:text-[#F1F5F9] transition-colors">
+        <AmbientBackground theme={theme} />
         <BootMatrixLoader
           visible={showBoot}
           onComplete={handleBootComplete}
@@ -421,7 +426,7 @@ export default function App() {
           </div>
         </header>
 
-        <main className="mx-auto max-w-6xl px-4 sm:px-6 pt-4 sm:pt-6 pb-36 lg:pb-16">
+        <main className="relative z-10 mx-auto max-w-6xl px-4 sm:px-6 pt-4 sm:pt-6 pb-36 lg:pb-16">
           {/* Admin-configured announcement banner */}
           {announcement && (
             <div
@@ -485,6 +490,7 @@ export default function App() {
                 <LandingPage
                   t={t}
                   lang={lang}
+                  theme={theme}
                   isSignedIn={Boolean(authUser)}
                   onNavigate={handleNavigate}
                   onReplayBoot={handleReplayBoot}
