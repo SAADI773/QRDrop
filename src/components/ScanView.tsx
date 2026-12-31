@@ -1,0 +1,714 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ChangeEvent, FormEvent } from 'react';
+import jsQR from 'jsqr';
+import {
+  Camera,
+  CameraOff,
+  Check,
+  Clock,
+  Download,
+  Eye,
+  EyeOff,
+  Flashlight,
+  ImagePlus,
+  Loader2,
+  QrCode,
+  RefreshCw,
+  ShieldAlert,
+} from 'lucide-react';
+import type { Copy } from '../lib/i18n.ts';
+import {
+  extractTransferCode,
+  formatBytes,
+  formatCodeDisplay,
+  formatCountdown,
+  getDeviceLabel,
+  getShortFileExtension,
+} from '../lib/format.ts';
+import { useTransferSocket } from '../hooks/useTransferSocket.ts';
+import { FileTypeIcon } from './FileTypeIcon.tsx';
+import type { HistoryItem, TransferInfo } from '../types.ts';
+
+interface Props {
+  t: Copy;
+  initialCode: string | null;
+  onConsumeInitialCode: () => void;
+  onRecordHistory: (item: HistoryItem) => void;
+}
+
+export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory }: Props) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const scanLoopRef = useRef<number | null>(null);
+  const qrImageInputRef = useRef<HTMLInputElement>(null);
+  const lastScanRef = useRef<number>(0);
+
+  const [cameraActive, setCameraActive] = useState(false);
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+
+  const [codeInput, setCodeInput] = useState('');
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+
+  const [incoming, setIncoming] = useState<TransferInfo | null>(null);
+  const [showPreview, setShowPreview] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState(0);
+  const [downloadedBytes, setDownloadedBytes] = useState(0);
+  const [downloadDone, setDownloadDone] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [now, setNow] = useState(Date.now());
+
+  // Live WebSocket updates for incoming transfer (so receiver sees if sender deletes or expires it)
+  useTransferSocket({
+    code: incoming?.code ?? null,
+    onUpdate: (updated) => {
+      setIncoming(updated);
+    },
+  });
+
+  useEffect(() => {
+    if (!incoming) return;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [incoming]);
+
+  const stopCamera = useCallback(() => {
+    if (scanLoopRef.current !== null) {
+      cancelAnimationFrame(scanLoopRef.current);
+      scanLoopRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+    setTorchOn(false);
+    setTorchSupported(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopCamera();
+    };
+  }, [stopCamera]);
+
+  const lookupTransfer = useCallback(
+    async (rawCode: string, notifyScan: boolean) => {
+      const code = extractTransferCode(rawCode);
+      if (!code) {
+        setLookupError(t.invalidCode);
+        return;
+      }
+
+      stopCamera();
+      setLookupLoading(true);
+      setLookupError(null);
+      setDownloadDone(false);
+      setDownloadError(null);
+      setShowPreview(false);
+
+      try {
+        const params = new URLSearchParams();
+        if (notifyScan) {
+          params.set('notify', '1');
+          params.set('device', getDeviceLabel());
+        }
+        const query = params.toString() ? `?${params.toString()}` : '';
+        const res = await fetch(`/api/transfers/${encodeURIComponent(code)}${query}`);
+        if (res.status === 404) {
+          setLookupError(t.codeNotFound);
+          return;
+        }
+        if (!res.ok) {
+          setLookupError(t.codeNotFound);
+          return;
+        }
+        const data = (await res.json()) as { transfer: TransferInfo };
+        setIncoming(data.transfer);
+        setCodeInput('');
+        if (typeof navigator.vibrate === 'function') {
+          navigator.vibrate(60);
+        }
+      } catch {
+        setLookupError(t.codeNotFound);
+      } finally {
+        setLookupLoading(false);
+      }
+    },
+    [stopCamera, t.codeNotFound, t.invalidCode],
+  );
+
+  // Auto-open transfer if user arrived via scanning a QR link (?receive=CODE)
+  useEffect(() => {
+    if (initialCode) {
+      lookupTransfer(initialCode, true);
+      onConsumeInitialCode();
+    }
+  }, [initialCode, lookupTransfer, onConsumeInitialCode]);
+
+  const startCamera = useCallback(
+    async (mode: 'environment' | 'user' = facingMode) => {
+      setCameraError(null);
+      setLookupError(null);
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setCameraError(t.cameraUnavailable);
+        return;
+      }
+
+      stopCamera();
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: mode },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        });
+
+        streamRef.current = stream;
+
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+          const caps = videoTrack.getCapabilities() as MediaTrackCapabilities & { torch?: boolean };
+          setTorchSupported(Boolean(caps.torch));
+        }
+
+        const video = videoRef.current;
+        if (!video) {
+          stopCamera();
+          return;
+        }
+        video.srcObject = stream;
+        await video.play();
+        setCameraActive(true);
+
+        const tick = (ts: number) => {
+          const vid = videoRef.current;
+          const canvas = canvasRef.current;
+          if (!vid || !canvas || !streamRef.current) return;
+
+          // Decode at ~10 fps to save mobile battery
+          if (ts - lastScanRef.current >= 100 && vid.readyState >= vid.HAVE_CURRENT_DATA) {
+            lastScanRef.current = ts;
+            const vw = vid.videoWidth;
+            const vh = vid.videoHeight;
+            if (vw > 0 && vh > 0) {
+              const targetW = Math.min(640, vw);
+              const targetH = Math.round((vh / vw) * targetW);
+              canvas.width = targetW;
+              canvas.height = targetH;
+              const ctx = canvas.getContext('2d', { willReadFrequently: true });
+              if (ctx) {
+                ctx.drawImage(vid, 0, 0, targetW, targetH);
+                const imgData = ctx.getImageData(0, 0, targetW, targetH);
+                const decoded = jsQR(imgData.data, targetW, targetH, {
+                  inversionAttempts: 'attemptBoth',
+                });
+                if (decoded && decoded.data) {
+                  const found = extractTransferCode(decoded.data);
+                  if (found) {
+                    lookupTransfer(found, true);
+                    return;
+                  }
+                }
+              }
+            }
+          }
+
+          scanLoopRef.current = requestAnimationFrame(tick);
+        };
+
+        scanLoopRef.current = requestAnimationFrame(tick);
+      } catch (err) {
+        const name = err instanceof Error ? err.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          setCameraError(t.cameraPermissionDenied);
+        } else {
+          setCameraError(t.cameraUnavailable);
+        }
+        stopCamera();
+      }
+    },
+    [facingMode, lookupTransfer, stopCamera, t.cameraPermissionDenied, t.cameraUnavailable],
+  );
+
+  const toggleSwitchCamera = () => {
+    const next = facingMode === 'environment' ? 'user' : 'environment';
+    setFacingMode(next);
+    if (cameraActive) {
+      startCamera(next);
+    }
+  };
+
+  const toggleTorch = async () => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || !torchSupported) return;
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: next } as MediaTrackConstraintSet],
+      });
+      setTorchOn(next);
+    } catch {
+      // Device rejected torch constraint
+    }
+  };
+
+  const handleQrImagePick = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setCameraError(null);
+    setLookupError(null);
+
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxSide = 1200;
+        let w = img.naturalWidth;
+        let h = img.naturalHeight;
+        if (w > maxSide || h > maxSide) {
+          const ratio = maxSide / Math.max(w, h);
+          w = Math.round(w * ratio);
+          h = Math.round(h * ratio);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          setLookupError(t.qrImageNotFound);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const decoded = jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
+        if (decoded && decoded.data) {
+          const found = extractTransferCode(decoded.data);
+          if (found) {
+            lookupTransfer(found, true);
+            return;
+          }
+        }
+        setLookupError(t.qrImageNotFound);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setLookupError(t.qrImageNotFound);
+    };
+    img.src = url;
+  };
+
+  const handleManualSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    lookupTransfer(codeInput, true);
+  };
+
+  const handleDownload = async () => {
+    if (!incoming || downloading) return;
+    setDownloading(true);
+    setDownloadError(null);
+    setDownloadProgress(0);
+    setDownloadedBytes(0);
+
+    const device = encodeURIComponent(getDeviceLabel());
+    const downloadUrl = `/api/transfers/${encodeURIComponent(incoming.code)}/download?device=${device}`;
+
+    try {
+      const res = await fetch(downloadUrl);
+      if (res.status === 410) {
+        setDownloadError(t.fileDeletedDesc);
+        return;
+      }
+      if (!res.ok) {
+        setDownloadError(t.codeNotFound);
+        return;
+      }
+
+      const contentLength = Number(res.headers.get('Content-Length')) || incoming.size;
+      let blob: Blob;
+
+      if (res.body) {
+        const reader = res.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let received = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            received += value.byteLength;
+            setDownloadedBytes(received);
+            if (contentLength > 0) {
+              setDownloadProgress(Math.min(100, Math.round((received / contentLength) * 100)));
+            }
+          }
+        }
+        blob = new Blob(chunks as BlobPart[], { type: incoming.mimeType || 'application/octet-stream' });
+      } else {
+        blob = await res.blob();
+        setDownloadProgress(100);
+        setDownloadedBytes(blob.size);
+      }
+
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = incoming.fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+
+      setDownloadDone(true);
+      if (typeof navigator.vibrate === 'function') {
+        navigator.vibrate([50, 40, 80]);
+      }
+
+      onRecordHistory({
+        id: `recv-${incoming.code}-${Date.now()}`,
+        direction: 'received',
+        code: incoming.code,
+        fileName: incoming.fileName,
+        mimeType: incoming.mimeType,
+        size: incoming.size,
+        timestamp: Date.now(),
+        peerDevice: incoming.senderDevice,
+        status: 'completed',
+      });
+    } catch {
+      setDownloadError(t.codeNotFound);
+    } finally {
+      setDownloading(false);
+    }
+  };
+
+  // Incoming File Receive Screen
+  if (incoming) {
+    const isDead =
+      incoming.status === 'expired' ||
+      incoming.status === 'deleted' ||
+      now >= incoming.expiresAt;
+    const isPdf = incoming.mimeType === 'application/pdf';
+    const isImage = incoming.mimeType.startsWith('image/') && incoming.previewable;
+    const ext = getShortFileExtension(incoming.fileName, incoming.mimeType);
+    const previewUrl = `/api/transfers/${encodeURIComponent(incoming.code)}/preview`;
+
+    return (
+      <div className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-5 sm:p-7">
+        <div className="flex items-center justify-between gap-3 pb-4 border-b border-[#EEF0F4] dark:border-[#1E293B]">
+          <div>
+            <div className="text-xs font-medium text-[#5B6678] dark:text-[#94A3B8]">
+              {t.incomingTitle} · <span dir="ltr" className="font-mono tabular-nums">{formatCodeDisplay(incoming.code)}</span>
+            </div>
+            <h2 className="mt-1 text-lg sm:text-xl font-bold text-[#0F172A] dark:text-[#F1F5F9] break-words">
+              {incoming.fileName}
+            </h2>
+          </div>
+          <FileTypeIcon mimeType={incoming.mimeType} fileName={incoming.fileName} size="lg" />
+        </div>
+
+        {/* Quiet unboxed metadata */}
+        <div className="mt-4 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
+          <span>{ext}</span>
+          <span aria-hidden="true">·</span>
+          <span>{formatBytes(incoming.size)}</span>
+          <span aria-hidden="true">·</span>
+          <span>
+            {t.fromDevice}: {incoming.senderDevice}
+          </span>
+          {!isDead && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1">
+                <Clock className="h-3.5 w-3.5" />
+                {formatCountdown(incoming.expiresAt, now)}
+              </span>
+            </>
+          )}
+        </div>
+
+        {incoming.oneTime && !isDead && !downloadDone && (
+          <div className="mt-4 flex items-start gap-2.5 rounded-xl bg-[#FEF3C7]/70 dark:bg-[#78350F]/25 px-3.5 py-2.5 text-xs text-[#92400E] dark:text-[#FCD34D]">
+            <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>{t.oneTimeWarning}</span>
+          </div>
+        )}
+
+        {/* Inline safe preview for PDF & Images */}
+        {!isDead && incoming.previewable && showPreview && (
+          <div className="mt-5 overflow-hidden rounded-2xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0B0F17]">
+            {isImage ? (
+              <img
+                src={previewUrl}
+                alt={incoming.fileName}
+                className="mx-auto max-h-80 w-auto object-contain"
+              />
+            ) : isPdf ? (
+              <iframe
+                src={previewUrl}
+                title={incoming.fileName}
+                className="h-80 w-full border-0 bg-white"
+              />
+            ) : null}
+          </div>
+        )}
+
+        {/* Download progress */}
+        {downloading && (
+          <div className="mt-5 space-y-2">
+            <div className="flex items-center justify-between text-xs text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
+              <span>{t.downloadingFile}</span>
+              <span>
+                {downloadProgress}% · {formatBytes(downloadedBytes)} / {formatBytes(incoming.size)}
+              </span>
+            </div>
+            <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]">
+              <div
+                className="h-full rounded-full bg-[#1D4ED8] transition-all duration-150"
+                style={{ width: `${downloadProgress}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {downloadDone && (
+          <div className="mt-5 flex items-center gap-2.5 rounded-xl bg-[#D1FAE5] dark:bg-[#064E3B]/40 px-4 py-3 text-sm font-semibold text-[#065F46] dark:text-[#6EE7B7]">
+            <Check className="h-5 w-5 shrink-0" />
+            <span>{t.savedSuccess}</span>
+          </div>
+        )}
+
+        {(isDead || downloadError) && !downloadDone && (
+          <div
+            role="alert"
+            className="mt-5 rounded-xl border border-[#FCA5A5] dark:border-[#7F1D1D] bg-[#FEF2F2] dark:bg-[#7F1D1D]/25 px-4 py-3 text-sm text-[#991B1B] dark:text-[#FCA5A5]"
+          >
+            {downloadError || (incoming.status === 'deleted' ? t.fileDeletedDesc : t.fileExpiredDesc)}
+          </div>
+        )}
+
+        {/* Action buttons */}
+        <div className="mt-6 flex flex-col sm:flex-row gap-3">
+          {!isDead && (
+            <button
+              type="button"
+              onClick={handleDownload}
+              disabled={downloading}
+              className="inline-flex min-h-[50px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#1D4ED8] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] active:scale-[0.98] disabled:opacity-60"
+            >
+              {downloading ? (
+                <Loader2 className="h-5 w-5 animate-spin" />
+              ) : (
+                <Download className="h-5 w-5" />
+              )}
+              <span>{downloadDone ? t.downloadAgain : t.downloadFile}</span>
+            </button>
+          )}
+
+          {!isDead && incoming.previewable && (
+            <button
+              type="button"
+              onClick={() => setShowPreview((p) => !p)}
+              className="inline-flex min-h-[50px] items-center justify-center gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#1A2233] px-5 py-3 text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] transition-colors hover:bg-[#EEF2F6] dark:hover:bg-[#232D3F]"
+            >
+              {showPreview ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              <span>{showPreview ? t.hidePreview : t.previewFile}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              setIncoming(null);
+              setDownloadDone(false);
+              setDownloadError(null);
+              setShowPreview(false);
+            }}
+            className="inline-flex min-h-[50px] items-center justify-center gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] px-5 py-3 text-sm font-semibold text-[#334155] dark:text-[#CBD5E1] transition-colors hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
+          >
+            <QrCode className="h-4 w-4" />
+            <span>{t.scanAnother}</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Camera Scanner + Manual Code screen
+  return (
+    <div className="space-y-5">
+      <div className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-5 sm:p-7">
+        <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#0F172A] dark:text-[#F1F5F9]">
+          {t.scanHeading}
+        </h1>
+        <p className="mt-1.5 text-sm leading-relaxed text-[#5B6678] dark:text-[#94A3B8]">
+          {t.scanSubheading}
+        </p>
+
+        {/* Hidden canvas & gallery QR input */}
+        <canvas ref={canvasRef} className="hidden" />
+        <input
+          ref={qrImageInputRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={handleQrImagePick}
+        />
+
+        {/* Camera viewfinder container */}
+        <div className="relative mt-5 aspect-[4/3] sm:aspect-[16/10] w-full overflow-hidden rounded-2xl bg-[#0F172A]">
+          <video
+            ref={videoRef}
+            playsInline
+            muted
+            className={`h-full w-full object-cover ${cameraActive ? 'block' : 'hidden'}`}
+          />
+
+          {cameraActive ? (
+            <>
+              {/* Target alignment corners */}
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25">
+                <div className="relative h-56 w-56 rounded-2xl">
+                  <span className="absolute left-0 top-0 h-8 w-8 rounded-tl-xl border-l-4 border-t-4 border-white" />
+                  <span className="absolute right-0 top-0 h-8 w-8 rounded-tr-xl border-r-4 border-t-4 border-white" />
+                  <span className="absolute bottom-0 left-0 h-8 w-8 rounded-bl-xl border-b-4 border-l-4 border-white" />
+                  <span className="absolute bottom-0 right-0 h-8 w-8 rounded-br-xl border-b-4 border-r-4 border-white" />
+                  <span className="animate-scanline absolute left-3 right-3 top-2 h-0.5 rounded-full bg-[#60A5FA]" />
+                </div>
+              </div>
+              <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-lg bg-black/65 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm">
+                {t.scanningHint}
+              </div>
+            </>
+          ) : (
+            <div className="flex h-full w-full flex-col items-center justify-center px-6 text-center text-white">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10">
+                <Camera className="h-7 w-7 text-white" />
+              </div>
+              <p className="mt-4 max-w-xs text-sm text-[#CBD5E1]">
+                {cameraError || t.scanningHint}
+              </p>
+              <button
+                type="button"
+                onClick={() => startCamera(facingMode)}
+                className="mt-5 inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#1D4ED8] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] active:scale-[0.98]"
+              >
+                <Camera className="h-4 w-4" />
+                <span>{t.startCamera}</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Camera toolbar */}
+        <div className="mt-3 flex flex-wrap items-center gap-2.5">
+          {cameraActive && (
+            <>
+              <button
+                type="button"
+                onClick={stopCamera}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#1A2233] px-4 py-2 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:bg-[#EEF2F6] dark:hover:bg-[#232D3F]"
+              >
+                <CameraOff className="h-4 w-4" />
+                <span>{t.stopCamera}</span>
+              </button>
+              <button
+                type="button"
+                onClick={toggleSwitchCamera}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#1A2233] px-4 py-2 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:bg-[#EEF2F6] dark:hover:bg-[#232D3F]"
+              >
+                <RefreshCw className="h-4 w-4" />
+                <span>{t.switchCamera}</span>
+              </button>
+              {torchSupported && (
+                <button
+                  type="button"
+                  onClick={toggleTorch}
+                  className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl border px-4 py-2 text-xs font-semibold transition-colors ${
+                    torchOn
+                      ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                      : 'border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#1A2233] text-[#0F172A] dark:text-[#F1F5F9]'
+                  }`}
+                >
+                  <Flashlight className="h-4 w-4" />
+                  <span>{t.torchToggle}</span>
+                </button>
+              )}
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => qrImageInputRef.current?.click()}
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#1A2233] px-4 py-2 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] transition-colors hover:bg-[#EEF2F6] dark:hover:bg-[#232D3F]"
+          >
+            <ImagePlus className="h-4 w-4" />
+            <span>{t.uploadQrImage}</span>
+          </button>
+        </div>
+
+        {/* Manual code entry */}
+        <div className="mt-6 pt-5 border-t border-[#EEF0F4] dark:border-[#1E293B]">
+          <label
+            htmlFor="manual-code-input"
+            className="block text-xs font-semibold text-[#334155] dark:text-[#CBD5E1]"
+          >
+            {t.orEnterCode}
+          </label>
+          <form onSubmit={handleManualSubmit} className="mt-2.5 flex flex-col sm:flex-row gap-2.5">
+            <input
+              id="manual-code-input"
+              type="text"
+              dir="ltr"
+              value={codeInput}
+              onChange={(e) => {
+                setCodeInput(e.target.value.toUpperCase().slice(0, 12));
+                if (lookupError) setLookupError(null);
+              }}
+              placeholder={t.codePlaceholder}
+              autoComplete="off"
+              autoCapitalize="characters"
+              className="min-h-[48px] flex-1 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] px-4 font-mono text-base font-semibold tracking-[0.14em] text-[#0F172A] dark:text-[#F1F5F9] placeholder:font-sans placeholder:text-sm placeholder:font-normal placeholder:tracking-normal placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+            />
+            <button
+              type="submit"
+              disabled={lookupLoading || !codeInput.trim()}
+              className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#0F172A] dark:bg-[#F1F5F9] px-6 py-3 text-sm font-semibold text-white dark:text-[#0F172A] transition-colors hover:bg-[#1E293B] dark:hover:bg-white disabled:opacity-50 whitespace-nowrap"
+            >
+              {lookupLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              <span>{lookupLoading ? t.lookingUp : t.openFile}</span>
+            </button>
+          </form>
+
+          {lookupError && (
+            <div
+              role="alert"
+              className="mt-3 rounded-xl border border-[#FCA5A5] dark:border-[#7F1D1D] bg-[#FEF2F2] dark:bg-[#7F1D1D]/25 px-4 py-2.5 text-sm text-[#991B1B] dark:text-[#FCA5A5]"
+            >
+              {lookupError}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

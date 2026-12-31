@@ -1,0 +1,6 @@
+{
+  "name": "QR Drop",
+  "description": "Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan the QR code from another phone, and transfer it in real time.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
