@@ -5,15 +5,19 @@ import {
   Clock,
   Copy as CopyIcon,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   Image as ImageIcon,
   Loader2,
+  Lock,
   Palette,
   Plus,
   QrCode,
   Share2,
   ShieldCheck,
   Trash2,
+  Unlock,
   Upload,
 } from 'lucide-react';
 import type { Copy } from '../lib/i18n.ts';
@@ -75,6 +79,9 @@ export function SendView({
 
   const [isDragging, setIsDragging] = useState(false);
   const [oneTime, setOneTime] = useState(false);
+  const [pinEnabled, setPinEnabled] = useState(false);
+  const [pin, setPin] = useState('');
+  const [showPin, setShowPin] = useState(false);
   const [ttlMinutes, setTtlMinutes] = useState<15 | 30 | 60>(
     systemSettings?.defaultTtlMinutes ?? 30,
   );
@@ -125,11 +132,19 @@ export function SendView({
       return;
     }
 
+    if (pinEnabled && !/^\d{4,6}$/.test(pin)) {
+      setError(t.pinInvalid);
+      return;
+    }
+
     const formData = new FormData();
     formData.append('file', file);
     formData.append('oneTime', String(oneTime));
     formData.append('ttlMinutes', String(ttlMinutes));
     formData.append('senderDevice', getDeviceLabel());
+    if (pinEnabled) {
+      formData.append('pin', pin);
+    }
 
     setUploading(true);
     setUploadProgress(0);
@@ -156,6 +171,8 @@ export function SendView({
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const data = JSON.parse(xhr.responseText) as UploadResponse;
+          setPin('');
+          setPinEnabled(false);
           onTransferCreated(data.transfer, data.deleteToken);
           onRecordHistory({
             id: `sent-${data.transfer.code}`,
@@ -169,6 +186,13 @@ export function SendView({
             deleteToken: data.deleteToken,
             expiresAt: data.transfer.expiresAt,
           });
+        } catch {
+          setError(t.uploadFailed);
+        }
+      } else if (xhr.status === 400) {
+        try {
+          const errBody = JSON.parse(xhr.responseText) as { error?: string };
+          setError(errBody.error === 'INVALID_PIN' ? t.pinInvalid : t.uploadFailed);
         } catch {
           setError(t.uploadFailed);
         }
@@ -299,6 +323,8 @@ export function SendView({
           return t.eventCreated;
         case 'scanned':
           return t.eventScanned;
+        case 'unlocked':
+          return t.eventUnlocked;
         case 'downloading':
           return t.eventDownloading;
         case 'completed':
@@ -333,6 +359,15 @@ export function SendView({
                     <>
                       <span aria-hidden="true">·</span>
                       <span>{t.oneTimeBadge}</span>
+                    </>
+                  )}
+                  {activeTransfer.protected && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1 font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">
+                        <Lock className="h-3 w-3 shrink-0" />
+                        <span>{t.pinBadge}</span>
+                      </span>
                     </>
                   )}
                 </div>
@@ -412,6 +447,12 @@ export function SendView({
                     {t.expiresIn}: {formatCountdown(activeTransfer.expiresAt, now)}
                   </span>
                 </div>
+                {activeTransfer.protected && (
+                  <p className="mt-3 flex items-start justify-center gap-1.5 rounded-xl bg-[#EFF6FF] dark:bg-[#1E3A8A]/25 px-3 py-2 text-[11px] font-medium leading-snug text-[#1E40AF] dark:text-[#93C5FD]">
+                    <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{t.pinShareNote}</span>
+                  </p>
+                )}
               </div>
             )}
 
@@ -505,6 +546,8 @@ export function SendView({
                       <Download className="h-3.5 w-3.5 text-[#1D4ED8] dark:text-[#93C5FD]" />
                     ) : ev.type === 'scanned' ? (
                       <QrCode className="h-3.5 w-3.5 text-[#1D4ED8] dark:text-[#93C5FD]" />
+                    ) : ev.type === 'unlocked' ? (
+                      <Unlock className="h-3.5 w-3.5 text-[#047857] dark:text-[#6EE7B7]" />
                     ) : ev.type === 'deleted' ? (
                       <Trash2 className="h-3.5 w-3.5 text-[#B91C1C] dark:text-[#FCA5A5]" />
                     ) : ev.type === 'expired' ? (
@@ -691,6 +734,89 @@ export function SendView({
               />
             </span>
           </button>
+
+          {/* Optional 4–6 digit PIN lock */}
+          <div className="sm:col-span-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0F1521] px-3.5 py-3 space-y-3">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={pinEnabled}
+              onClick={() => {
+                setPinEnabled((prev) => {
+                  const next = !prev;
+                  if (!next) {
+                    setPin('');
+                    if (error === t.pinInvalid) setError(null);
+                  }
+                  return next;
+                });
+              }}
+              className="flex min-h-[36px] w-full items-start justify-between gap-3 text-start"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                  <span>{t.pinLockLabel}</span>
+                </div>
+                <div className="mt-0.5 text-[11px] leading-snug text-[#5B6678] dark:text-[#94A3B8]">
+                  {t.pinLockDesc}
+                </div>
+              </div>
+              <span
+                dir="ltr"
+                className={`mt-1 inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+                  pinEnabled ? 'bg-[#1D4ED8]' : 'bg-[#CBD5E1] dark:bg-[#334155]'
+                }`}
+              >
+                <span
+                  className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+                    pinEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+
+            {pinEnabled && (
+              <div className="pt-1">
+                <div className="relative flex items-center max-w-xs">
+                  <input
+                    id="transfer-pin-input"
+                    type={showPin ? 'text' : 'password'}
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    dir="ltr"
+                    maxLength={6}
+                    value={pin}
+                    onChange={(e) => {
+                      const digitsOnly = e.target.value.replace(/\D/g, '').slice(0, 6);
+                      setPin(digitsOnly);
+                      if (error === t.pinInvalid) setError(null);
+                    }}
+                    placeholder={t.pinPlaceholder}
+                    autoComplete="new-password"
+                    className="min-h-[44px] w-full rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131926] pl-4 pr-20 font-mono text-base font-semibold tracking-[0.22em] text-[#0F172A] dark:text-[#F1F5F9] placeholder:font-sans placeholder:text-xs placeholder:font-normal placeholder:tracking-normal placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+                  />
+                  <span
+                    dir="ltr"
+                    className="pointer-events-none absolute right-11 text-[11px] font-mono tabular-nums text-[#64748B] dark:text-[#94A3B8]"
+                  >
+                    {pin.length}/6
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowPin((p) => !p)}
+                    aria-label={showPin ? 'Hide PIN' : 'Show PIN'}
+                    className="absolute right-1.5 inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
+                  >
+                    {showPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                <p className="mt-1.5 text-[11px] text-[#5B6678] dark:text-[#94A3B8]">
+                  {t.pinShareNote}
+                </p>
+              </div>
+            )}
+          </div>
         </div>
 
         <p className="mt-4 text-center text-xs text-[#64748B] dark:text-[#94A3B8]">

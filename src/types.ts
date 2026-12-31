@@ -6,7 +6,7 @@ export type TransferStatus = 'active' | 'scanned' | 'downloading' | 'completed' 
 
 export interface TransferEvent {
   id: string;
-  type: 'created' | 'scanned' | 'downloading' | 'completed' | 'deleted' | 'expired';
+  type: 'created' | 'scanned' | 'unlocked' | 'downloading' | 'completed' | 'deleted' | 'expired';
   device?: string;
   timestamp: number;
 }
@@ -19,6 +19,7 @@ export interface TransferInfo {
   createdAt: number;
   expiresAt: number;
   oneTime: boolean;
+  protected: boolean;
   senderDevice: string;
   status: TransferStatus;
   downloadCount: number;

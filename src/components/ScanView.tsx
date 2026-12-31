@@ -12,9 +12,11 @@ import {
   Flashlight,
   ImagePlus,
   Loader2,
+  Lock,
   QrCode,
   RefreshCw,
   ShieldAlert,
+  Unlock,
 } from 'lucide-react';
 import type { Copy } from '../lib/i18n.ts';
 import {
@@ -56,6 +58,13 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
   const [lookupError, setLookupError] = useState<string | null>(null);
 
   const [incoming, setIncoming] = useState<TransferInfo | null>(null);
+  const [unlockToken, setUnlockToken] = useState<string | null>(null);
+  const [pinInput, setPinInput] = useState('');
+  const [showPin, setShowPin] = useState(false);
+  const [unlockLoading, setUnlockLoading] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [pinCooldownSeconds, setPinCooldownSeconds] = useState(0);
+  const [pinLockedForever, setPinLockedForever] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState(0);
@@ -78,6 +87,14 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [incoming]);
+
+  useEffect(() => {
+    if (pinCooldownSeconds <= 0) return;
+    const id = setTimeout(() => {
+      setPinCooldownSeconds((s) => Math.max(0, s - 1));
+    }, 1000);
+    return () => clearTimeout(id);
+  }, [pinCooldownSeconds]);
 
   const stopCamera = useCallback(() => {
     if (scanLoopRef.current !== null) {
@@ -116,6 +133,11 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
       setDownloadDone(false);
       setDownloadError(null);
       setShowPreview(false);
+      setUnlockToken(null);
+      setPinInput('');
+      setUnlockError(null);
+      setPinCooldownSeconds(0);
+      setPinLockedForever(false);
 
       try {
         const params = new URLSearchParams();
@@ -322,6 +344,74 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
     lookupTransfer(codeInput, true);
   };
 
+  const handleUnlockSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!incoming || unlockLoading || pinLockedForever || pinCooldownSeconds > 0) return;
+
+    const cleanPin = pinInput.trim();
+    if (!/^\d{4,6}$/.test(cleanPin)) {
+      setUnlockError(t.pinInvalid);
+      return;
+    }
+
+    setUnlockLoading(true);
+    setUnlockError(null);
+    try {
+      const res = await fetch(`/api/transfers/${encodeURIComponent(incoming.code)}/unlock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: cleanPin, device: getDeviceLabel() }),
+      });
+
+      const data = (await res.json()) as {
+        unlocked?: boolean;
+        unlockToken?: string | null;
+        error?: string;
+        remainingAttempts?: number;
+        retryAfterSeconds?: number;
+      };
+
+      if (res.ok && data.unlocked) {
+        setUnlockToken(data.unlockToken ?? 'unlocked');
+        setPinInput('');
+        setUnlockError(null);
+        if (typeof navigator.vibrate === 'function') {
+          navigator.vibrate([40, 30, 50]);
+        }
+        return;
+      }
+
+      if (res.status === 423 || data.error === 'PIN_LOCKED') {
+        setPinLockedForever(true);
+        setUnlockError(t.pinPermanentlyLocked);
+        return;
+      }
+
+      if (res.status === 429 || data.error === 'PIN_COOLDOWN') {
+        const secs = Math.max(1, data.retryAfterSeconds ?? 60);
+        setPinCooldownSeconds(secs);
+        setUnlockError(null);
+        return;
+      }
+
+      if (res.status === 410) {
+        setUnlockError(t.fileDeletedDesc);
+        return;
+      }
+
+      if (res.status === 401 && typeof data.remainingAttempts === 'number') {
+        setUnlockError(`${t.pinWrong} (${data.remainingAttempts} ${t.pinAttemptsLeft})`);
+        return;
+      }
+
+      setUnlockError(data.error === 'INVALID_PIN_FORMAT' ? t.pinInvalid : t.pinWrong);
+    } catch {
+      setUnlockError(t.pinWrong);
+    } finally {
+      setUnlockLoading(false);
+    }
+  };
+
   const handleDownload = async () => {
     if (!incoming || downloading) return;
     setDownloading(true);
@@ -333,7 +423,15 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
     const downloadUrl = `/api/transfers/${encodeURIComponent(incoming.code)}/download?device=${device}`;
 
     try {
-      const res = await fetch(downloadUrl);
+      const res = await fetch(downloadUrl, {
+        headers: unlockToken ? { 'X-Unlock-Token': unlockToken } : undefined,
+      });
+      if (res.status === 401) {
+        setUnlockToken(null);
+        setShowPreview(false);
+        setUnlockError(t.pinRequiredDesc);
+        return;
+      }
       if (res.status === 410) {
         setDownloadError(t.fileDeletedDesc);
         return;
@@ -410,8 +508,11 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
       now >= incoming.expiresAt;
     const isPdf = incoming.mimeType === 'application/pdf';
     const isImage = incoming.mimeType.startsWith('image/') && incoming.previewable;
+    const isPinLocked = incoming.protected && !unlockToken && !isDead;
     const ext = getShortFileExtension(incoming.fileName, incoming.mimeType);
-    const previewUrl = `/api/transfers/${encodeURIComponent(incoming.code)}/preview`;
+    const previewUrl = `/api/transfers/${encodeURIComponent(incoming.code)}/preview${
+      unlockToken && incoming.protected ? `?unlockToken=${encodeURIComponent(unlockToken)}` : ''
+    }`;
 
     return (
       <div className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-5 sm:p-7">
@@ -445,6 +546,19 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
               </span>
             </>
           )}
+          {incoming.protected && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">
+                {unlockToken ? (
+                  <Unlock className="h-3.5 w-3.5 text-[#047857] dark:text-[#6EE7B7]" />
+                ) : (
+                  <Lock className="h-3.5 w-3.5" />
+                )}
+                <span>{t.pinBadge}</span>
+              </span>
+            </>
+          )}
         </div>
 
         {incoming.oneTime && !isDead && !downloadDone && (
@@ -454,8 +568,105 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
           </div>
         )}
 
+        {/* PIN Unlock Gate */}
+        {isPinLocked && (
+          <form
+            onSubmit={handleUnlockSubmit}
+            className="mt-5 rounded-2xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] p-4 sm:p-5 space-y-3.5"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#1D4ED8]/10 text-[#1D4ED8] dark:bg-[#3B82F6]/20 dark:text-[#93C5FD]">
+                <Lock className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9]">
+                  {t.pinRequiredTitle}
+                </h3>
+                <p className="mt-0.5 text-xs leading-relaxed text-[#5B6678] dark:text-[#94A3B8]">
+                  {t.pinRequiredDesc}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <div className="relative flex-1">
+                <input
+                  id="unlock-pin-input"
+                  type={showPin ? 'text' : 'password'}
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  dir="ltr"
+                  maxLength={6}
+                  autoFocus
+                  autoComplete="one-time-code"
+                  disabled={pinLockedForever || unlockLoading}
+                  value={pinInput}
+                  onChange={(e) => {
+                    const digitsOnly = e.target.value.replace(/\D/g, '').slice(0, 6);
+                    setPinInput(digitsOnly);
+                    if (unlockError) setUnlockError(null);
+                  }}
+                  placeholder={t.pinPlaceholder}
+                  className="min-h-[48px] w-full rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131926] pl-4 pr-11 font-mono text-lg font-semibold tracking-[0.24em] text-[#0F172A] dark:text-[#F1F5F9] placeholder:font-sans placeholder:text-xs placeholder:font-normal placeholder:tracking-normal placeholder:text-[#94A3B8] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20 disabled:opacity-50"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPin((p) => !p)}
+                  aria-label={showPin ? 'Hide PIN' : 'Show PIN'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex h-8 w-8 items-center justify-center rounded-lg text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
+                >
+                  {showPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+
+              <button
+                type="submit"
+                disabled={
+                  unlockLoading ||
+                  pinLockedForever ||
+                  pinCooldownSeconds > 0 ||
+                  pinInput.length < 4
+                }
+                className="inline-flex min-h-[48px] shrink-0 items-center justify-center gap-2 rounded-xl bg-[#1D4ED8] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] active:scale-[0.98] disabled:opacity-50 whitespace-nowrap"
+              >
+                {unlockLoading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Unlock className="h-4 w-4" />
+                )}
+                <span>{unlockLoading ? t.pinUnlocking : t.pinUnlockBtn}</span>
+              </button>
+            </div>
+
+            {pinCooldownSeconds > 0 && (
+              <div
+                role="alert"
+                className="rounded-xl bg-[#FEF3C7]/80 dark:bg-[#78350F]/30 px-3 py-2 text-xs font-medium text-[#92400E] dark:text-[#FCD34D] tabular-nums"
+              >
+                {t.pinCooldown} {pinCooldownSeconds}s
+              </div>
+            )}
+
+            {unlockError && pinCooldownSeconds === 0 && (
+              <div
+                role="alert"
+                className="rounded-xl border border-[#FCA5A5] dark:border-[#7F1D1D] bg-[#FEF2F2] dark:bg-[#7F1D1D]/25 px-3 py-2 text-xs font-medium text-[#991B1B] dark:text-[#FCA5A5]"
+              >
+                {unlockError}
+              </div>
+            )}
+          </form>
+        )}
+
+        {incoming.protected && unlockToken && !isDead && !downloadDone && (
+          <div className="mt-4 flex items-center gap-2 rounded-xl bg-[#D1FAE5]/60 dark:bg-[#064E3B]/35 px-3.5 py-2 text-xs font-semibold text-[#065F46] dark:text-[#6EE7B7]">
+            <Unlock className="h-4 w-4 shrink-0" />
+            <span>{t.pinUnlockedMsg}</span>
+          </div>
+        )}
+
         {/* Inline safe preview for PDF & Images */}
-        {!isDead && incoming.previewable && showPreview && (
+        {!isDead && !isPinLocked && incoming.previewable && showPreview && (
           <div className="mt-5 overflow-hidden rounded-2xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0B0F17]">
             {isImage ? (
               <img
@@ -512,7 +723,7 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
 
         {/* Action buttons */}
         <div className="mt-6 flex flex-col sm:flex-row gap-3">
-          {!isDead && (
+          {!isDead && !isPinLocked && (
             <button
               type="button"
               onClick={handleDownload}
@@ -528,7 +739,7 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
             </button>
           )}
 
-          {!isDead && incoming.previewable && (
+          {!isDead && !isPinLocked && incoming.previewable && (
             <button
               type="button"
               onClick={() => setShowPreview((p) => !p)}
@@ -543,6 +754,11 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
             type="button"
             onClick={() => {
               setIncoming(null);
+              setUnlockToken(null);
+              setPinInput('');
+              setUnlockError(null);
+              setPinCooldownSeconds(0);
+              setPinLockedForever(false);
               setDownloadDone(false);
               setDownloadError(null);
               setShowPreview(false);

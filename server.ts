@@ -24,6 +24,9 @@ const HARD_MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB ceiling
 const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 const CODE_LENGTH = 6;
 const CODE_REGEX = /^[A-Z0-9]{6}$/;
+const PIN_REGEX = /^\d{4,6}$/;
+const UNLOCK_TOKEN_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_PIN_TOTAL_ATTEMPTS = 15;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -66,6 +69,10 @@ interface StoredTransfer {
   createdAt: number;
   expiresAt: number;
   oneTime: boolean;
+  pinHash?: string; // scrypt salt:hash for optional 4-6 digit PIN
+  pinFailedAttempts: number;
+  pinLockedUntil?: number;
+  unlockTokens: Map<string, number>; // sha256(unlockToken) -> expiresAt
   senderDevice: string;
   ownerUserId?: string;
   deleteToken: string;
@@ -344,6 +351,7 @@ function toPublicTransfer(record: StoredTransfer): TransferInfo {
     createdAt: record.createdAt,
     expiresAt: record.expiresAt,
     oneTime: record.oneTime,
+    protected: Boolean(record.pinHash),
     senderDevice: record.senderDevice,
     status: record.status,
     downloadCount: record.downloadCount,
@@ -352,6 +360,25 @@ function toPublicTransfer(record: StoredTransfer): TransferInfo {
     previewable: SAFE_PREVIEW_MIMES.has(record.mimeType),
     events: record.events.slice(-20),
   };
+}
+
+function isValidUnlockToken(record: StoredTransfer, req: Request): boolean {
+  if (!record.pinHash) return true;
+  const now = Date.now();
+  for (const [k, exp] of record.unlockTokens.entries()) {
+    if (now >= exp) record.unlockTokens.delete(k);
+  }
+  const headerToken = (req.header('X-Unlock-Token') || '').trim();
+  const queryToken = typeof req.query.unlockToken === 'string' ? req.query.unlockToken.trim() : '';
+  const token = headerToken || queryToken;
+  if (!token) return false;
+  const tokenHash = hashToken(token);
+  const exp = record.unlockTokens.get(tokenHash);
+  if (!exp || now >= exp) {
+    record.unlockTokens.delete(tokenHash);
+    return false;
+  }
+  return true;
 }
 
 function pushEvent(
@@ -397,6 +424,7 @@ function expireRecord(record: StoredTransfer): void {
     record.oneTimeCleanupTimer = undefined;
   }
   record.status = 'expired';
+  record.unlockTokens.clear();
   if (!record.fileDeleted) {
     safeUnlink(record.storedFileName);
     record.fileDeleted = true;
@@ -889,6 +917,7 @@ app.delete('/api/admin/transfers/:code', requireAdmin, (_req, res) => {
     record.fileDeleted = true;
   }
   record.status = 'deleted';
+  record.unlockTokens.clear();
   pushEvent(record, 'deleted', 'Admin');
   broadcastTransfer(code, {
     type: 'transfer:updated',
@@ -1107,6 +1136,17 @@ app.post('/api/transfers', (req: Request, res: Response) => {
     const allowedTtls = new Set([15, 30, 60]);
     const ttlMinutes = allowedTtls.has(ttlRaw) ? ttlRaw : settings.defaultTtlMinutes;
     const oneTime = req.body?.oneTime === 'true' || req.body?.oneTime === '1';
+    const rawPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+    let pinHash: string | undefined;
+    if (rawPin.length > 0) {
+      if (!PIN_REGEX.test(rawPin)) {
+        safeUnlink(file.filename);
+        res.status(400).json({ error: 'INVALID_PIN' });
+        return;
+      }
+      pinHash = hashPassword(rawPin);
+    }
+
     const senderDevice = sanitizeText(req.body?.senderDevice, 'Unknown device', 48);
     const mimeType =
       typeof file.mimetype === 'string' && file.mimetype.length > 0 && file.mimetype.length <= 120
@@ -1125,6 +1165,9 @@ app.post('/api/transfers', (req: Request, res: Response) => {
       createdAt: now,
       expiresAt: now + ttlMinutes * 60 * 1000,
       oneTime,
+      pinHash,
+      pinFailedAttempts: 0,
+      unlockTokens: new Map<string, number>(),
       senderDevice,
       ownerUserId: auth?.user.id,
       deleteToken,
@@ -1192,6 +1235,97 @@ app.get('/api/transfers/:code', (req: Request, res: Response) => {
   res.json({ transfer: toPublicTransfer(record) });
 });
 
+app.post('/api/transfers/:code/unlock', (req: Request, res: Response) => {
+  const code = normalizeCode(req.params.code || '');
+  if (!code) {
+    res.status(400).json({ error: 'INVALID_CODE' });
+    return;
+  }
+
+  const record = transfers.get(code);
+  if (!record) {
+    res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+
+  if (isExpired(record)) {
+    expireRecord(record);
+    res.status(410).json({ error: 'EXPIRED' });
+    return;
+  }
+
+  if (record.fileDeleted || record.status === 'deleted') {
+    res.status(410).json({ error: 'DELETED' });
+    return;
+  }
+
+  if (!record.pinHash) {
+    res.json({ unlocked: true, unlockToken: null });
+    return;
+  }
+
+  if (record.pinFailedAttempts >= MAX_PIN_TOTAL_ATTEMPTS) {
+    res.status(423).json({ error: 'PIN_LOCKED' });
+    return;
+  }
+
+  const now = Date.now();
+  if (record.pinLockedUntil && now < record.pinLockedUntil) {
+    res.status(429).json({
+      error: 'PIN_COOLDOWN',
+      retryAfterSeconds: Math.ceil((record.pinLockedUntil - now) / 1000),
+    });
+    return;
+  }
+
+  const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+  if (!PIN_REGEX.test(pin)) {
+    res.status(400).json({ error: 'INVALID_PIN_FORMAT' });
+    return;
+  }
+
+  if (!verifyPassword(pin, record.pinHash)) {
+    record.pinFailedAttempts += 1;
+    if (record.pinFailedAttempts >= MAX_PIN_TOTAL_ATTEMPTS) {
+      addAudit('transfer', 'PIN locked after max failed attempts', 'Receiver', code);
+      res.status(423).json({ error: 'PIN_LOCKED' });
+      return;
+    }
+    if (record.pinFailedAttempts % 5 === 0) {
+      const cooldownMs = record.pinFailedAttempts >= 10 ? 5 * 60 * 1000 : 60 * 1000;
+      record.pinLockedUntil = now + cooldownMs;
+      res.status(429).json({
+        error: 'PIN_COOLDOWN',
+        retryAfterSeconds: Math.ceil(cooldownMs / 1000),
+      });
+      return;
+    }
+    const nextLockBoundary = Math.ceil(record.pinFailedAttempts / 5) * 5;
+    res.status(401).json({
+      error: 'INVALID_PIN',
+      remainingAttempts: Math.max(0, nextLockBoundary - record.pinFailedAttempts),
+    });
+    return;
+  }
+
+  record.pinFailedAttempts = 0;
+  record.pinLockedUntil = undefined;
+
+  const unlockToken = crypto.randomBytes(24).toString('base64url');
+  const tokenExp = Math.min(now + UNLOCK_TOKEN_TTL_MS, record.expiresAt);
+  record.unlockTokens.set(hashToken(unlockToken), tokenExp);
+
+  const device = sanitizeText(req.body?.device, 'Unknown device', 48);
+  pushEvent(record, 'unlocked', device);
+  broadcastTransfer(code, {
+    type: 'transfer:updated',
+    transfer: toPublicTransfer(record),
+  });
+  addAudit('transfer', 'PIN unlocked', device, code);
+
+  res.json({ unlocked: true, unlockToken });
+});
+
 app.get('/api/transfers/:code/preview', (req: Request, res: Response) => {
   const code = normalizeCode(req.params.code || '');
   if (!code) {
@@ -1202,6 +1336,11 @@ app.get('/api/transfers/:code/preview', (req: Request, res: Response) => {
   const record = transfers.get(code);
   if (!record || isExpired(record) || record.fileDeleted || record.status === 'deleted') {
     res.status(404).json({ error: 'NOT_FOUND' });
+    return;
+  }
+
+  if (!isValidUnlockToken(record, req)) {
+    res.status(401).json({ error: 'PIN_REQUIRED' });
     return;
   }
 
@@ -1225,6 +1364,7 @@ app.get('/api/transfers/:code/preview', (req: Request, res: Response) => {
   res.setHeader('Content-Length', String(record.size));
   res.setHeader('Content-Disposition', buildContentDisposition('inline', record.fileName));
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   if (record.mimeType.startsWith('image/')) {
     res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self';");
   }
@@ -1259,6 +1399,11 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
 
   if (record.fileDeleted || record.status === 'deleted') {
     res.status(410).json({ error: 'DELETED' });
+    return;
+  }
+
+  if (!isValidUnlockToken(record, req)) {
+    res.status(401).json({ error: 'PIN_REQUIRED' });
     return;
   }
 
@@ -1311,6 +1456,7 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
           record.fileDeleted = true;
         }
         record.status = 'deleted';
+        record.unlockTokens.clear();
         pushEvent(record, 'deleted');
         broadcastTransfer(code, {
           type: 'transfer:updated',
@@ -1366,6 +1512,7 @@ app.delete('/api/transfers/:code', (req: Request, res: Response) => {
   }
 
   record.status = 'deleted';
+  record.unlockTokens.clear();
   pushEvent(record, 'deleted');
   broadcastTransfer(code, {
     type: 'transfer:updated',

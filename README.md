@@ -5,6 +5,7 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 ## Features
 
 - **Instant QR File Transfer** — Upload files from one phone and share via a scannable QR code or 6-character transfer code.
+- **Password-Protected Transfers (4–6 digit PIN)** — Optionally lock any PDF or file with a numeric PIN so receivers must unlock it after scanning before previewing or downloading.
 - **Built-in Scanner** — Scan live using the phone camera (`jsQR`), decode a QR image from the gallery, or enter the code manually.
 - **Custom QR Code Designer** — Reshape generated QR codes with 5 module styles (`Classic`, `Rounded`, `Dots`, `Diamond`, `Pillars`), 3 corner eye styles (`Square`, `Soft`, `Circle`), 6 color themes, optional center badges (`QR`, `PDF`), and 1024×1024 PNG export.
 - **Real-Time Transfer Updates** — Live WebSocket updates (`ws`) keep sender and receiver synced on delivery status.
@@ -77,17 +78,17 @@ Copy `.env.example` to configure optional runtime settings:
 
 ## Security Notes
 
-- Passwords are salted and hashed with Node `crypto.scryptSync` and verified using `crypto.timingSafeEqual`.
+- Passwords and optional transfer PINs are salted and hashed with Node `crypto.scryptSync` and verified using `crypto.timingSafeEqual`.
+- PIN-protected transfers enforce server-side lockout/cooldowns against guessing and require a short-lived unlock token (kept in client memory) for both preview and download.
 - Bearer session tokens are stored hashed on the server and kept strictly in client memory (never persisted in `localStorage` or `sessionStorage`).
 - Uploaded files and server-side state are stored in the OS temporary directory with path-traversal protection.
 
 ## Planned Roadmap
 
-1. **Password-protected transfers** — Optional 4–6 digit PIN to lock sensitive files.
-2. **Multi-file & ZIP bundling** — Share multiple files together under one QR code.
-3. **One-time self-destruct & custom expiry** — Configure download limits and expiry windows.
-4. **End-to-end encryption (E2EE)** — Encrypt files in the browser before upload.
-5. **Direct P2P WebRTC mode** — Transfer large files directly on the same network.
+1. **Multi-file & ZIP bundling** — Share multiple files together under one QR code.
+2. **One-time self-destruct & custom expiry** — Configure download limits and expiry windows.
+3. **End-to-end encryption (E2EE)** — Encrypt files in the browser before upload.
+4. **Direct P2P WebRTC mode** — Transfer large files directly on the same network.
 
 ## License
 

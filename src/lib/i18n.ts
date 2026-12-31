@@ -59,6 +59,12 @@ export interface Copy {
   maxSizeNote: string;
   oneTimeLabel: string;
   oneTimeDesc: string;
+  pinLockLabel: string;
+  pinLockDesc: string;
+  pinPlaceholder: string;
+  pinInvalid: string;
+  pinBadge: string;
+  pinShareNote: string;
   expiryLabel: string;
   minutes: string;
   uploadingLabel: string;
@@ -91,6 +97,7 @@ export interface Copy {
   liveActivity: string;
   eventCreated: string;
   eventScanned: string;
+  eventUnlocked: string;
   eventDownloading: string;
   eventCompleted: string;
   eventDeleted: string;
@@ -126,6 +133,15 @@ export interface Copy {
   fileExpiredDesc: string;
   fileDeletedDesc: string;
   oneTimeWarning: string;
+  pinRequiredTitle: string;
+  pinRequiredDesc: string;
+  pinUnlockBtn: string;
+  pinUnlocking: string;
+  pinWrong: string;
+  pinAttemptsLeft: string;
+  pinCooldown: string;
+  pinPermanentlyLocked: string;
+  pinUnlockedMsg: string;
   // History view
   historyHeading: string;
   historySubheading: string;
@@ -213,6 +229,12 @@ export const COPY: Record<Language, Copy> = {
     maxSizeNote: 'زیادہ سے زیادہ 50 MB',
     oneTimeLabel: 'ایک بار ڈاؤنلوڈ',
     oneTimeDesc: 'پہلی ڈاؤنلوڈ مکمل ہوتے ہی سرور سے خود بخود حذف ہو جائے گی۔',
+    pinLockLabel: 'پن کوڈ لاک (4–6 ہندسے)',
+    pinLockDesc: 'صرف پن کوڈ رکھنے والا شخص ہی سکین کے بعد فائل دیکھ یا ڈاؤنلوڈ کر سکے گا۔',
+    pinPlaceholder: '4 سے 6 ہندسوں کا پن',
+    pinInvalid: 'براہ کرم صرف 4 سے 6 ہندسوں (0-9) کا پن درج کریں۔',
+    pinBadge: 'پن محفوظ',
+    pinShareNote: 'یہ پن کوڈ کیو آر لنک میں شامل نہیں — اسے وصول کنندہ کو الگ سے بتائیں۔',
     expiryLabel: 'معیاد',
     minutes: 'منٹ',
     uploadingLabel: 'فائل اپلوڈ ہو رہی ہے…',
@@ -245,6 +267,7 @@ export const COPY: Record<Language, Copy> = {
     liveActivity: 'لائیو ٹرانسفر تفصیل',
     eventCreated: 'فائل اپلوڈ کر دی گئی',
     eventScanned: 'دوسرے موبائل نے کیو آر سکین کیا',
+    eventUnlocked: 'درست پن کوڈ سے فائل ان لاک ہوئی',
     eventDownloading: 'ڈاؤنلوڈ شروع ہو گیا',
     eventCompleted: 'فائل مکمل محفوظ ہو گئی',
     eventDeleted: 'فائل سرور سے حذف کر دی گئی',
@@ -280,6 +303,15 @@ export const COPY: Record<Language, Copy> = {
     fileExpiredDesc: 'اس فائل کی معیاد ختم ہو چکی ہے اور یہ سرور سے ہٹا دی گئی ہے۔',
     fileDeletedDesc: 'بھیجنے والے نے یا ایک بار ڈاؤنلوڈ کی وجہ سے یہ فائل حذف ہو چکی ہے۔',
     oneTimeWarning: 'یہ ایک بار ڈاؤنلوڈ ہونے والی فائل ہے، محفوظ ہوتے ہی حذف ہو جائے گی۔',
+    pinRequiredTitle: 'یہ فائل پن کوڈ سے محفوظ ہے',
+    pinRequiredDesc: 'فائل دیکھنے یا محفوظ کرنے کے لیے بھیجنے والے کا 4 سے 6 ہندسوں کا پن درج کریں۔',
+    pinUnlockBtn: 'ان لاک کریں',
+    pinUnlocking: 'تصدیق جاری ہے…',
+    pinWrong: 'غلط پن کوڈ۔ دوبارہ کوشش کریں۔',
+    pinAttemptsLeft: 'باقی کوششیں',
+    pinCooldown: 'بہت زیادہ غلط کوششیں۔ براہ کرم کچھ سیکنڈ بعد دوبارہ کوشش کریں:',
+    pinPermanentlyLocked: 'بہت زیادہ غلط کوششوں کی وجہ سے یہ فائل لاک کر دی گئی ہے۔',
+    pinUnlockedMsg: 'فائل ان لاک ہو گئی — اب آپ اسے محفوظ کر سکتے ہیں۔',
 
     historyHeading: 'حالیہ ٹرانسفرز',
     historySubheading: 'اس موبائل سے بھیجی اور موصول کی گئی فائلوں کی فہرست۔',
@@ -365,6 +397,12 @@ export const COPY: Record<Language, Copy> = {
     maxSizeNote: 'Up to 50 MB',
     oneTimeLabel: 'One-time transfer',
     oneTimeDesc: 'Automatically deletes the file from the server after the first download.',
+    pinLockLabel: 'PIN lock (4–6 digits)',
+    pinLockDesc: 'Require a numeric PIN before anyone can preview or download after scanning.',
+    pinPlaceholder: 'Enter 4–6 digit PIN',
+    pinInvalid: 'Please enter a valid 4 to 6 digit numeric PIN.',
+    pinBadge: 'PIN locked',
+    pinShareNote: 'This PIN is never stored in the QR code — share it separately with the receiver.',
     expiryLabel: 'Expires in',
     minutes: 'min',
     uploadingLabel: 'Uploading file…',
@@ -397,6 +435,7 @@ export const COPY: Record<Language, Copy> = {
     liveActivity: 'Live transfer log',
     eventCreated: 'File uploaded and ready',
     eventScanned: 'Receiver scanned the QR code',
+    eventUnlocked: 'Transfer unlocked with PIN',
     eventDownloading: 'Download started',
     eventCompleted: 'File saved on receiver',
     eventDeleted: 'File removed from server',
@@ -432,6 +471,15 @@ export const COPY: Record<Language, Copy> = {
     fileExpiredDesc: 'This transfer has expired and the file has been removed.',
     fileDeletedDesc: 'This file was deleted by the sender or after a one-time download.',
     oneTimeWarning: 'One-time transfer — this file will be removed after download completes.',
+    pinRequiredTitle: 'This file is PIN protected',
+    pinRequiredDesc: 'Enter the 4–6 digit PIN shared by the sender to preview or download.',
+    pinUnlockBtn: 'Unlock file',
+    pinUnlocking: 'Verifying…',
+    pinWrong: 'Incorrect PIN. Please try again.',
+    pinAttemptsLeft: 'attempts remaining',
+    pinCooldown: 'Too many wrong attempts. Try again in',
+    pinPermanentlyLocked: 'This transfer is locked after too many incorrect PIN attempts.',
+    pinUnlockedMsg: 'Unlocked — you can now preview or save this file.',
 
     historyHeading: 'Recent transfers',
     historySubheading: 'Files sent and received from this device.',
