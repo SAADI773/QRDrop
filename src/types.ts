@@ -20,6 +20,7 @@ export interface TransferInfo {
   expiresAt: number;
   oneTime: boolean;
   protected: boolean;
+  encrypted?: boolean;
   bundleCount?: number;
   bundleFiles?: string[];
   senderDevice: string;

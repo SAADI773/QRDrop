@@ -10,12 +10,14 @@ import {
   FileText,
   FolderArchive,
   Image as ImageIcon,
+  KeyRound,
   Loader2,
   Lock,
   Palette,
   Plus,
   QrCode,
   Share2,
+  Shield,
   ShieldCheck,
   Trash2,
   Unlock,
@@ -40,6 +42,7 @@ import {
   exportStyledQrPng,
 } from './StyledQrCode.tsx';
 import type { QrDesignConfig } from './StyledQrCode.tsx';
+import { buildClientZip, encryptFilePayload, isE2EESupported } from '../lib/e2ee.ts';
 import type { HistoryItem, Language, SystemSettings, TransferInfo, UploadResponse } from '../types.ts';
 
 interface Props {
@@ -47,11 +50,18 @@ interface Props {
   lang: Language;
   activeTransfer: TransferInfo | null;
   activeDeleteToken: string | null;
+  activeEncryptionKey?: string | null;
+  activeLocalDisplayName?: string | null;
   authToken?: string | null;
   systemSettings?: SystemSettings | null;
   qrDesign: QrDesignConfig;
   onChangeQrDesign: (next: QrDesignConfig) => void;
-  onTransferCreated: (transfer: TransferInfo, deleteToken: string) => void;
+  onTransferCreated: (
+    transfer: TransferInfo,
+    deleteToken: string,
+    encryptionKey?: string | null,
+    localDisplayName?: string | null,
+  ) => void;
   onTransferUpdated: (transfer: TransferInfo) => void;
   onClearActive: () => void;
   onRecordHistory: (item: HistoryItem) => void;
@@ -63,6 +73,8 @@ export function SendView({
   lang,
   activeTransfer,
   activeDeleteToken,
+  activeEncryptionKey,
+  activeLocalDisplayName,
   authToken,
   systemSettings,
   qrDesign,
@@ -78,6 +90,7 @@ export function SendView({
 
   const maxSizeMb = systemSettings?.maxFileSizeMb ?? 50;
   const maxBytes = maxSizeMb * 1024 * 1024;
+  const e2eeSupported = isE2EESupported();
 
   const MAX_BUNDLE_FILES = 20;
 
@@ -85,6 +98,8 @@ export function SendView({
   const [queuedFiles, setQueuedFiles] = useState<File[]>([]);
   const [bundleName, setBundleName] = useState('');
   const [isBundlingUpload, setIsBundlingUpload] = useState(false);
+  const [encryptingPhase, setEncryptingPhase] = useState(false);
+  const [e2eeEnabled, setE2eeEnabled] = useState<boolean>(e2eeSupported);
   const [oneTime, setOneTime] = useState(false);
   const [pinEnabled, setPinEnabled] = useState(false);
   const [pin, setPin] = useState('');
@@ -100,7 +115,7 @@ export function SendView({
   const [error, setError] = useState<string | null>(null);
 
   const [showQrDesigner, setShowQrDesigner] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<'code' | 'link' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'code' | 'link' | 'key' | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [now, setNow] = useState(Date.now());
 
@@ -120,11 +135,14 @@ export function SendView({
     return () => clearInterval(id);
   }, [activeTransfer]);
 
+  // Decryption key is placed strictly in URL fragment (#k=...) — never sent to HTTP server
   const shareUrl = activeTransfer
-    ? `${window.location.origin}/?receive=${activeTransfer.code}`
+    ? `${window.location.origin}/?receive=${activeTransfer.code}${
+        activeTransfer.encrypted && activeEncryptionKey ? `#k=${activeEncryptionKey}` : ''
+      }`
     : '';
 
-  const uploadFiles = (filesToSend: File[]) => {
+  const uploadFiles = async (filesToSend: File[]) => {
     setError(null);
     if (filesToSend.length === 0) return;
 
@@ -153,34 +171,90 @@ export function SendView({
     }
 
     const isMulti = filesToSend.length > 1;
+    const useE2EE = e2eeEnabled && e2eeSupported;
+    const displayLabel = isMulti
+      ? `${bundleName.trim() || 'QRDrop-Bundle'}.zip`
+      : filesToSend[0].name;
+
+    setUploading(true);
+    setIsBundlingUpload(isMulti);
+    setEncryptingPhase(useE2EE);
+    setUploadProgress(0);
+    setUploadedBytes(0);
+    setTotalBytes(combinedBytes);
+    setUploadingName(
+      isMulti ? `${displayLabel} (${filesToSend.length} ${t.bundleFilesLabel})` : displayLabel,
+    );
+
     const formData = new FormData();
-    if (isMulti) {
-      for (const f of filesToSend) {
-        formData.append('files', f);
+    let generatedKey: string | null = null;
+    let localMetaMime = isMulti ? 'application/zip' : filesToSend[0].type || 'application/octet-stream';
+    let localMetaName = displayLabel;
+
+    try {
+      if (useE2EE) {
+        let sourceBlob: Blob;
+        let bundleEntries: string[] | undefined;
+
+        if (isMulti) {
+          const clientZip = await buildClientZip(filesToSend, bundleName.trim() || undefined);
+          sourceBlob = clientZip.blob;
+          localMetaName = clientZip.fileName;
+          localMetaMime = 'application/zip';
+          bundleEntries = clientZip.entryNames;
+        } else {
+          sourceBlob = filesToSend[0];
+        }
+
+        const { encryptedBlob, keyBase64Url } = await encryptFilePayload(sourceBlob, {
+          name: localMetaName,
+          mimeType: localMetaMime,
+          bundleCount: isMulti ? filesToSend.length : undefined,
+          bundleFiles: bundleEntries,
+        });
+
+        if (encryptedBlob.size > maxBytes) {
+          setUploading(false);
+          setIsBundlingUpload(false);
+          setEncryptingPhase(false);
+          setError(
+            lang === 'ur'
+              ? `انکرپٹڈ فائل کا سائز ${maxSizeMb} MB سے زیادہ ہے۔`
+              : `Encrypted payload exceeds the ${maxSizeMb} MB limit.`,
+          );
+          return;
+        }
+
+        generatedKey = keyBase64Url;
+        setTotalBytes(encryptedBlob.size);
+        formData.append('file', encryptedBlob, 'encrypted.qrenc');
+        formData.append('encrypted', 'true');
+      } else if (isMulti) {
+        for (const f of filesToSend) {
+          formData.append('files', f);
+        }
+        if (bundleName.trim()) {
+          formData.append('bundleName', bundleName.trim());
+        }
+      } else {
+        formData.append('file', filesToSend[0]);
       }
-      if (bundleName.trim()) {
-        formData.append('bundleName', bundleName.trim());
-      }
-    } else {
-      formData.append('file', filesToSend[0]);
+    } catch {
+      setUploading(false);
+      setIsBundlingUpload(false);
+      setEncryptingPhase(false);
+      setError(t.e2eeUnavailable);
+      return;
     }
+
+    setEncryptingPhase(false);
+
     formData.append('oneTime', String(oneTime));
     formData.append('ttlMinutes', String(ttlMinutes));
     formData.append('senderDevice', getDeviceLabel());
     if (pinEnabled) {
       formData.append('pin', pin);
     }
-
-    setUploading(true);
-    setIsBundlingUpload(isMulti);
-    setUploadProgress(0);
-    setUploadedBytes(0);
-    setTotalBytes(combinedBytes);
-    setUploadingName(
-      isMulti
-        ? `${bundleName.trim() || 'QRDrop-Bundle'}.zip (${filesToSend.length} ${t.bundleFilesLabel})`
-        : filesToSend[0].name,
-    );
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/transfers');
@@ -206,13 +280,13 @@ export function SendView({
           setPinEnabled(false);
           setQueuedFiles([]);
           setBundleName('');
-          onTransferCreated(data.transfer, data.deleteToken);
+          onTransferCreated(data.transfer, data.deleteToken, generatedKey, localMetaName);
           onRecordHistory({
             id: `sent-${data.transfer.code}`,
             direction: 'sent',
             code: data.transfer.code,
-            fileName: data.transfer.fileName,
-            mimeType: data.transfer.mimeType,
+            fileName: useE2EE ? localMetaName : data.transfer.fileName,
+            mimeType: useE2EE ? localMetaMime : data.transfer.mimeType,
             size: data.transfer.size,
             timestamp: data.transfer.createdAt,
             status: 'active',
@@ -309,7 +383,7 @@ export function SendView({
     handleIncomingFiles(e.dataTransfer.files);
   };
 
-  const handleCopy = async (kind: 'code' | 'link', value: string) => {
+  const handleCopy = async (kind: 'code' | 'link' | 'key', value: string) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedKey(kind);
@@ -413,10 +487,14 @@ export function SendView({
               <FileTypeIcon mimeType={activeTransfer.mimeType} fileName={activeTransfer.fileName} />
               <div className="min-w-0 flex-1">
                 <h2 className="text-base sm:text-lg font-semibold text-[#0F172A] dark:text-[#F1F5F9] truncate">
-                  {activeTransfer.fileName}
+                  {activeLocalDisplayName || activeTransfer.fileName}
                 </h2>
                 <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
-                  <span>{ext}</span>
+                  <span>
+                    {activeTransfer.encrypted
+                      ? getShortFileExtension(activeLocalDisplayName || activeTransfer.fileName, activeTransfer.mimeType)
+                      : ext}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span>{formatBytes(activeTransfer.size)}</span>
                   {activeTransfer.bundleCount && activeTransfer.bundleCount > 1 && (
@@ -435,6 +513,15 @@ export function SendView({
                     <>
                       <span aria-hidden="true">·</span>
                       <span>{t.oneTimeBadge}</span>
+                    </>
+                  )}
+                  {activeTransfer.encrypted && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1 font-semibold text-[#047857] dark:text-[#6EE7B7]">
+                        <Shield className="h-3 w-3 shrink-0" />
+                        <span>{t.e2eeBadge}</span>
+                      </span>
                     </>
                   )}
                   {activeTransfer.protected && (
@@ -523,8 +610,14 @@ export function SendView({
                     {t.expiresIn}: {formatCountdown(activeTransfer.expiresAt, now)}
                   </span>
                 </div>
+                {activeTransfer.encrypted && (
+                  <p className="mt-3 flex items-start justify-center gap-1.5 rounded-xl bg-[#D1FAE5]/60 dark:bg-[#064E3B]/35 px-3 py-2 text-[11px] font-medium leading-snug text-[#065F46] dark:text-[#6EE7B7]">
+                    <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{t.e2eeShareNote}</span>
+                  </p>
+                )}
                 {activeTransfer.protected && (
-                  <p className="mt-3 flex items-start justify-center gap-1.5 rounded-xl bg-[#EFF6FF] dark:bg-[#1E3A8A]/25 px-3 py-2 text-[11px] font-medium leading-snug text-[#1E40AF] dark:text-[#93C5FD]">
+                  <p className="mt-2 flex items-start justify-center gap-1.5 rounded-xl bg-[#EFF6FF] dark:bg-[#1E3A8A]/25 px-3 py-2 text-[11px] font-medium leading-snug text-[#1E40AF] dark:text-[#93C5FD]">
                     <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span>{t.pinShareNote}</span>
                   </p>
@@ -570,6 +663,23 @@ export function SendView({
                     <ImageIcon className="h-4 w-4" />
                     <span className="whitespace-nowrap">QR PNG</span>
                   </button>
+
+                  {activeTransfer.encrypted && activeEncryptionKey && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('key', activeEncryptionKey)}
+                      className="col-span-2 sm:col-span-3 inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-[#6EE7B7]/60 dark:border-[#065F46] bg-[#ECFDF5] dark:bg-[#064E3B]/25 px-3 py-2 text-xs font-semibold text-[#065F46] dark:text-[#6EE7B7] transition-colors hover:bg-[#D1FAE5] dark:hover:bg-[#064E3B]/45"
+                    >
+                      {copiedKey === 'key' ? (
+                        <Check className="h-4 w-4" />
+                      ) : (
+                        <KeyRound className="h-4 w-4" />
+                      )}
+                      <span className="whitespace-nowrap">
+                        {copiedKey === 'key' ? t.copied : t.e2eeCopyKey}
+                      </span>
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -726,7 +836,9 @@ export function SendView({
                   {uploadingName}
                 </div>
                 <div className="mt-1 text-xs text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
-                  {isBundlingUpload ? t.bundleZipping : t.uploadingLabel} {uploadProgress}% · {formatBytes(uploadedBytes)} / {formatBytes(totalBytes)}
+                  {encryptingPhase
+                    ? t.e2eeEncrypting
+                    : `${isBundlingUpload ? t.bundleZipping : t.uploadingLabel} ${uploadProgress}% · ${formatBytes(uploadedBytes)} / ${formatBytes(totalBytes)}`}
                 </div>
               </div>
               <div className="h-2 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]">
@@ -939,6 +1051,39 @@ export function SendView({
               />
             </span>
           </button>
+
+          {/* End-to-end encryption (E2EE) switch */}
+          {e2eeSupported && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={e2eeEnabled}
+              onClick={() => setE2eeEnabled((prev) => !prev)}
+              className="sm:col-span-2 flex min-h-[44px] items-start justify-between gap-3 rounded-xl bg-[#ECFDF5] dark:bg-[#064E3B]/25 border border-[#A7F3D0]/70 dark:border-[#065F46] px-3.5 py-2.5 text-start transition-colors hover:bg-[#D1FAE5]/70 dark:hover:bg-[#064E3B]/35"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#065F46] dark:text-[#6EE7B7]">
+                  <Shield className="h-3.5 w-3.5 shrink-0" />
+                  <span>{t.e2eeLabel}</span>
+                </div>
+                <div className="mt-0.5 text-[11px] leading-snug text-[#047857]/85 dark:text-[#A7F3D0]/80">
+                  {t.e2eeDesc}
+                </div>
+              </div>
+              <span
+                dir="ltr"
+                className={`mt-1 inline-flex h-6 w-11 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+                  e2eeEnabled ? 'bg-[#059669]' : 'bg-[#CBD5E1] dark:bg-[#334155]'
+                }`}
+              >
+                <span
+                  className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${
+                    e2eeEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </span>
+            </button>
+          )}
 
           {/* Optional 4–6 digit PIN lock */}
           <div className="sm:col-span-2 rounded-xl bg-[#F8FAFC] dark:bg-[#0F1521] px-3.5 py-3 space-y-3">

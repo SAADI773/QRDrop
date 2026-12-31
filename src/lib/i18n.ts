@@ -75,6 +75,22 @@ export interface Copy {
   bundleMaxFilesError: string;
   bundleFilesLabel: string;
   bundleContentsTitle: string;
+  e2eeLabel: string;
+  e2eeDesc: string;
+  e2eeBadge: string;
+  e2eeEncrypting: string;
+  e2eeShareNote: string;
+  e2eeCopyKey: string;
+  e2eeKeyRequiredTitle: string;
+  e2eeKeyRequiredDesc: string;
+  e2eeKeyPlaceholder: string;
+  e2eeKeyInvalid: string;
+  e2eeDecrypting: string;
+  e2eeDecryptFailed: string;
+  e2eeDecryptedSuccess: string;
+  e2eeDecryptBtn: string;
+  e2eeServerBlindLabel: string;
+  e2eeUnavailable: string;
   expiryLabel: string;
   minutes: string;
   uploadingLabel: string;
@@ -255,6 +271,22 @@ export const COPY: Record<Language, Copy> = {
     bundleMaxFilesError: 'ایک بنڈل میں زیادہ سے زیادہ 20 فائلیں شامل کی جا سکتی ہیں۔',
     bundleFilesLabel: 'فائلیں',
     bundleContentsTitle: 'اس ZIP آرکائیو میں شامل فائلیں',
+    e2eeLabel: 'اینڈ ٹو اینڈ انکرپشن (E2EE)',
+    e2eeDesc: 'اپلوڈ سے پہلے آپ کے فون پر فائل لاک ہوتی ہے — چابی صرف کیو آر لنک میں رہتی ہے۔',
+    e2eeBadge: 'E2EE محفوظ',
+    e2eeEncrypting: 'آپ کے فون میں انکرپٹ ہو رہی ہے…',
+    e2eeShareNote: 'ڈکرپشن چابی صرف اس کیو آر کوڈ اور لنک کے اندر ہے — سرور کو فائل یا نام نظر نہیں آتا۔',
+    e2eeCopyKey: 'چابی کاپی کریں',
+    e2eeKeyRequiredTitle: 'ڈکرپشن چابی درکار ہے',
+    e2eeKeyRequiredDesc: 'یہ فائل اینکرپٹڈ ہے۔ براہ کرم مکمل کیو آر کوڈ سکین کریں یا نیچے چابی / لنک پیسٹ کریں۔',
+    e2eeKeyPlaceholder: 'کیو آر لنک یا چابی پیسٹ کریں',
+    e2eeKeyInvalid: 'براہ کرم درست ڈکرپشن چابی یا پورا کیو آر لنک درج کریں۔',
+    e2eeDecrypting: 'فائل آپ کے فون میں کھولی جا رہی ہے…',
+    e2eeDecryptFailed: 'فائل نہیں کھل سکی — چابی غلط ہے یا ڈیٹا تبدیل ہو چکا ہے۔',
+    e2eeDecryptedSuccess: 'فائل کامیابی سے ڈکرپٹ اور محفوظ ہو گئی!',
+    e2eeDecryptBtn: 'ڈکرپٹ اور کھولیں',
+    e2eeServerBlindLabel: 'انکرپٹڈ فائل (نام اور مواد سرور سے مخفی)',
+    e2eeUnavailable: 'اس براؤزر میں انکرپشن دستیاب نہیں۔',
     expiryLabel: 'معیاد',
     minutes: 'منٹ',
     uploadingLabel: 'فائل اپلوڈ ہو رہی ہے…',
@@ -433,6 +465,22 @@ export const COPY: Record<Language, Copy> = {
     bundleMaxFilesError: 'You can bundle up to 20 files at once.',
     bundleFilesLabel: 'files',
     bundleContentsTitle: 'Included in this ZIP archive',
+    e2eeLabel: 'End-to-end encryption (E2EE)',
+    e2eeDesc: 'Encrypts files right inside your browser before upload. The key stays only in the QR link.',
+    e2eeBadge: 'E2EE',
+    e2eeEncrypting: 'Encrypting on your device…',
+    e2eeShareNote: 'The decryption key lives only in this QR code link — the server never sees your file or filename.',
+    e2eeCopyKey: 'Copy key',
+    e2eeKeyRequiredTitle: 'Decryption key required',
+    e2eeKeyRequiredDesc: 'This transfer is end-to-end encrypted. Scan the full QR code or paste the key/share link below.',
+    e2eeKeyPlaceholder: 'Paste decryption key or full QR link',
+    e2eeKeyInvalid: 'Please enter a valid decryption key or full QR share link.',
+    e2eeDecrypting: 'Decrypting on your device…',
+    e2eeDecryptFailed: 'Could not decrypt — wrong key or the file was tampered with.',
+    e2eeDecryptedSuccess: 'Decrypted & verified on your device!',
+    e2eeDecryptBtn: 'Decrypt & unlock',
+    e2eeServerBlindLabel: 'Encrypted file (contents & name hidden from server)',
+    e2eeUnavailable: 'Encryption is not supported in this browser.',
     expiryLabel: 'Expires in',
     minutes: 'min',
     uploadingLabel: 'Uploading file…',

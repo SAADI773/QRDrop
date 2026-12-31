@@ -12,10 +12,12 @@ import {
   Flashlight,
   FolderArchive,
   ImagePlus,
+  KeyRound,
   Loader2,
   Lock,
   QrCode,
   RefreshCw,
+  Shield,
   ShieldAlert,
   Unlock,
 } from 'lucide-react';
@@ -28,6 +30,8 @@ import {
   getDeviceLabel,
   getShortFileExtension,
 } from '../lib/format.ts';
+import { decryptFilePayload, extractKeyFromInput, isValidKeyFormat } from '../lib/e2ee.ts';
+import type { E2EEMetadata } from '../lib/e2ee.ts';
 import { useTransferSocket } from '../hooks/useTransferSocket.ts';
 import { FileTypeIcon } from './FileTypeIcon.tsx';
 import { MatrixTransferLoader } from './MatrixLoader.tsx';
@@ -36,11 +40,12 @@ import type { HistoryItem, TransferInfo } from '../types.ts';
 interface Props {
   t: Copy;
   initialCode: string | null;
+  initialKey?: string | null;
   onConsumeInitialCode: () => void;
   onRecordHistory: (item: HistoryItem) => void;
 }
 
-export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory }: Props) {
+export function ScanView({ t, initialCode, initialKey, onConsumeInitialCode, onRecordHistory }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -59,6 +64,12 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
   const [lookupError, setLookupError] = useState<string | null>(null);
 
   const [incoming, setIncoming] = useState<TransferInfo | null>(null);
+  const [encryptionKey, setEncryptionKey] = useState<string | null>(null);
+  const [manualKeyInput, setManualKeyInput] = useState('');
+  const [manualKeyError, setManualKeyError] = useState<string | null>(null);
+  const [decrypting, setDecrypting] = useState(false);
+  const [decryptedMeta, setDecryptedMeta] = useState<E2EEMetadata | null>(null);
+  const [decryptedBlobUrl, setDecryptedBlobUrl] = useState<string | null>(null);
   const [unlockToken, setUnlockToken] = useState<string | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [showPin, setShowPin] = useState(false);
@@ -73,6 +84,15 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
   const [downloadDone, setDownloadDone] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
+
+  // Clean up local decrypted object URLs to avoid retaining sensitive blobs in memory
+  useEffect(() => {
+    return () => {
+      if (decryptedBlobUrl) {
+        URL.revokeObjectURL(decryptedBlobUrl);
+      }
+    };
+  }, [decryptedBlobUrl]);
 
   // Live WebSocket updates for incoming transfer (so receiver sees if sender deletes or expires it)
   useTransferSocket({
@@ -121,12 +141,14 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
   }, [stopCamera]);
 
   const lookupTransfer = useCallback(
-    async (rawCode: string, notifyScan: boolean) => {
-      const code = extractTransferCode(rawCode);
+    async (rawCodeOrUrl: string, notifyScan: boolean, explicitKey?: string | null) => {
+      const code = extractTransferCode(rawCodeOrUrl);
       if (!code) {
         setLookupError(t.invalidCode);
         return;
       }
+
+      const extractedKey = explicitKey || extractKeyFromInput(rawCodeOrUrl);
 
       stopCamera();
       setLookupLoading(true);
@@ -139,6 +161,14 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
       setUnlockError(null);
       setPinCooldownSeconds(0);
       setPinLockedForever(false);
+      setManualKeyInput('');
+      setManualKeyError(null);
+      setDecryptedMeta(null);
+      setDecryptedBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      setEncryptionKey(extractedKey && isValidKeyFormat(extractedKey) ? extractedKey : null);
 
       try {
         const params = new URLSearchParams();
@@ -171,13 +201,13 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
     [stopCamera, t.codeNotFound, t.invalidCode],
   );
 
-  // Auto-open transfer if user arrived via scanning a QR link (?receive=CODE)
+  // Auto-open transfer if user arrived via scanning a QR link (?receive=CODE#k=KEY)
   useEffect(() => {
     if (initialCode) {
-      lookupTransfer(initialCode, true);
+      lookupTransfer(initialCode, true, initialKey ?? null);
       onConsumeInitialCode();
     }
-  }, [initialCode, lookupTransfer, onConsumeInitialCode]);
+  }, [initialCode, initialKey, lookupTransfer, onConsumeInitialCode]);
 
   const startCamera = useCallback(
     async (mode: 'environment' | 'user' = facingMode) => {
@@ -243,7 +273,7 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
                 if (decoded && decoded.data) {
                   const found = extractTransferCode(decoded.data);
                   if (found) {
-                    lookupTransfer(found, true);
+                    lookupTransfer(decoded.data, true);
                     return;
                   }
                 }
@@ -324,7 +354,7 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
         if (decoded && decoded.data) {
           const found = extractTransferCode(decoded.data);
           if (found) {
-            lookupTransfer(found, true);
+            lookupTransfer(decoded.data, true);
             return;
           }
         }
@@ -413,8 +443,27 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
     }
   };
 
+  const handleManualKeySubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const extracted = extractKeyFromInput(manualKeyInput);
+    if (!extracted) {
+      setManualKeyError(t.e2eeKeyInvalid);
+      return;
+    }
+    setEncryptionKey(extracted);
+    setManualKeyInput('');
+    setManualKeyError(null);
+    setDownloadError(null);
+  };
+
   const handleDownload = async () => {
-    if (!incoming || downloading) return;
+    if (!incoming || downloading || decrypting) return;
+
+    if (incoming.encrypted && !encryptionKey) {
+      setManualKeyError(t.e2eeKeyRequiredDesc);
+      return;
+    }
+
     setDownloading(true);
     setDownloadError(null);
     setDownloadProgress(0);
@@ -443,7 +492,7 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
       }
 
       const contentLength = Number(res.headers.get('Content-Length')) || incoming.size;
-      let blob: Blob;
+      let rawBytes: Uint8Array;
 
       if (res.body) {
         const reader = res.body.getReader();
@@ -462,21 +511,58 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
             }
           }
         }
-        blob = new Blob(chunks as BlobPart[], { type: incoming.mimeType || 'application/octet-stream' });
+        rawBytes = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          rawBytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
       } else {
-        blob = await res.blob();
+        const buf = await res.arrayBuffer();
+        rawBytes = new Uint8Array(buf);
         setDownloadProgress(100);
-        setDownloadedBytes(blob.size);
+        setDownloadedBytes(rawBytes.byteLength);
       }
 
-      const blobUrl = URL.createObjectURL(blob);
+      let finalBlob: Blob;
+      let finalFileName = incoming.fileName;
+      let finalMime = incoming.mimeType || 'application/octet-stream';
+
+      if (incoming.encrypted && encryptionKey) {
+        setDecrypting(true);
+        try {
+          const decrypted = await decryptFilePayload(rawBytes, encryptionKey);
+          finalBlob = decrypted.blob;
+          finalFileName = decrypted.meta.name;
+          finalMime = decrypted.meta.mimeType;
+          setDecryptedMeta(decrypted.meta);
+        } catch {
+          setDownloadError(t.e2eeDecryptFailed);
+          return;
+        } finally {
+          setDecrypting(false);
+        }
+      } else {
+        finalBlob = new Blob([rawBytes as BlobPart], { type: finalMime });
+      }
+
+      const blobUrl = URL.createObjectURL(finalBlob);
+      if (incoming.encrypted) {
+        setDecryptedBlobUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return blobUrl;
+        });
+      }
+
       const a = document.createElement('a');
       a.href = blobUrl;
-      a.download = incoming.fileName;
+      a.download = finalFileName;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+      if (!incoming.encrypted) {
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+      }
 
       setDownloadDone(true);
       if (typeof navigator.vibrate === 'function') {
@@ -487,9 +573,9 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
         id: `recv-${incoming.code}-${Date.now()}`,
         direction: 'received',
         code: incoming.code,
-        fileName: incoming.fileName,
-        mimeType: incoming.mimeType,
-        size: incoming.size,
+        fileName: finalFileName,
+        mimeType: finalMime,
+        size: finalBlob.size,
         timestamp: Date.now(),
         peerDevice: incoming.senderDevice,
         status: 'completed',
@@ -498,6 +584,7 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
       setDownloadError(t.codeNotFound);
     } finally {
       setDownloading(false);
+      setDecrypting(false);
     }
   };
 
@@ -507,13 +594,27 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
       incoming.status === 'expired' ||
       incoming.status === 'deleted' ||
       now >= incoming.expiresAt;
-    const isPdf = incoming.mimeType === 'application/pdf';
-    const isImage = incoming.mimeType.startsWith('image/') && incoming.previewable;
+    const effectiveName = decryptedMeta?.name || (incoming.encrypted ? t.e2eeServerBlindLabel : incoming.fileName);
+    const effectiveMime = decryptedMeta?.mimeType || incoming.mimeType;
+    const effectiveBundleFiles = decryptedMeta?.bundleFiles || incoming.bundleFiles;
+    const effectiveBundleCount = decryptedMeta?.bundleCount || incoming.bundleCount;
+    const isPdf = effectiveMime === 'application/pdf';
+    const isImage =
+      effectiveMime.startsWith('image/') &&
+      (incoming.encrypted ? Boolean(decryptedBlobUrl) : incoming.previewable);
+    const canPreview = incoming.encrypted
+      ? Boolean(decryptedBlobUrl && (isPdf || effectiveMime.startsWith('image/')))
+      : incoming.previewable;
     const isPinLocked = incoming.protected && !unlockToken && !isDead;
-    const ext = getShortFileExtension(incoming.fileName, incoming.mimeType);
-    const previewUrl = `/api/transfers/${encodeURIComponent(incoming.code)}/preview${
-      unlockToken && incoming.protected ? `?unlockToken=${encodeURIComponent(unlockToken)}` : ''
-    }`;
+    const isKeyMissing = Boolean(incoming.encrypted && !encryptionKey && !isDead);
+    const ext = incoming.encrypted && !decryptedMeta
+      ? 'E2EE'
+      : getShortFileExtension(effectiveName, effectiveMime);
+    const previewUrl = incoming.encrypted
+      ? decryptedBlobUrl || ''
+      : `/api/transfers/${encodeURIComponent(incoming.code)}/preview${
+          unlockToken && incoming.protected ? `?unlockToken=${encodeURIComponent(unlockToken)}` : ''
+        }`;
 
     return (
       <div className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-5 sm:p-7">
@@ -523,10 +624,10 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
               {t.incomingTitle} · <span dir="ltr" className="font-mono tabular-nums">{formatCodeDisplay(incoming.code)}</span>
             </div>
             <h2 className="mt-1 text-lg sm:text-xl font-bold text-[#0F172A] dark:text-[#F1F5F9] break-words">
-              {incoming.fileName}
+              {effectiveName}
             </h2>
           </div>
-          <FileTypeIcon mimeType={incoming.mimeType} fileName={incoming.fileName} size="lg" />
+          <FileTypeIcon mimeType={effectiveMime} fileName={effectiveName} size="lg" />
         </div>
 
         {/* Quiet unboxed metadata */}
@@ -534,11 +635,11 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
           <span>{ext}</span>
           <span aria-hidden="true">·</span>
           <span>{formatBytes(incoming.size)}</span>
-          {incoming.bundleCount && incoming.bundleCount > 1 && (
+          {effectiveBundleCount && effectiveBundleCount > 1 && (
             <>
               <span aria-hidden="true">·</span>
               <span>
-                {incoming.bundleCount} {t.bundleFilesLabel}
+                {effectiveBundleCount} {t.bundleFilesLabel}
               </span>
             </>
           )}
@@ -552,6 +653,15 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
               <span className="inline-flex items-center gap-1">
                 <Clock className="h-3.5 w-3.5" />
                 {formatCountdown(incoming.expiresAt, now)}
+              </span>
+            </>
+          )}
+          {incoming.encrypted && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 font-semibold text-[#047857] dark:text-[#6EE7B7]">
+                <Shield className="h-3.5 w-3.5" />
+                <span>{t.e2eeBadge}</span>
               </span>
             </>
           )}
@@ -570,16 +680,16 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
           )}
         </div>
 
-        {incoming.bundleFiles && incoming.bundleFiles.length > 1 && (
+        {effectiveBundleFiles && effectiveBundleFiles.length > 1 && (
           <div className="mt-4 rounded-2xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0F1521] p-4">
             <div className="flex items-center gap-2 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] pb-2 border-b border-[#E2E8F0] dark:border-[#1E293B]">
               <FolderArchive className="h-3.5 w-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
               <span>
-                {t.bundleContentsTitle} ({incoming.bundleFiles.length})
+                {t.bundleContentsTitle} ({effectiveBundleFiles.length})
               </span>
             </div>
             <ul className="mt-2 max-h-40 overflow-y-auto divide-y divide-[#EEF0F4] dark:divide-[#1E293B]">
-              {incoming.bundleFiles.map((entry, idx) => (
+              {effectiveBundleFiles.map((entry, idx) => (
                 <li
                   key={`${entry}-${idx}`}
                   className="py-1.5 text-xs text-[#334155] dark:text-[#CBD5E1] truncate"
@@ -589,6 +699,57 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
               ))}
             </ul>
           </div>
+        )}
+
+        {/* Missing Decryption Key Gate (when opened via 6-char code without #k= fragment) */}
+        {isKeyMissing && (
+          <form
+            onSubmit={handleManualKeySubmit}
+            className="mt-5 rounded-2xl border border-[#A7F3D0] dark:border-[#065F46] bg-[#ECFDF5] dark:bg-[#064E3B]/25 p-4 sm:p-5 space-y-3"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#059669]/15 text-[#047857] dark:text-[#6EE7B7]">
+                <KeyRound className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-[#064E3B] dark:text-[#6EE7B7]">
+                  {t.e2eeKeyRequiredTitle}
+                </h3>
+                <p className="mt-0.5 text-xs leading-relaxed text-[#047857] dark:text-[#A7F3D0]/85">
+                  {t.e2eeKeyRequiredDesc}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="text"
+                dir="ltr"
+                value={manualKeyInput}
+                onChange={(e) => {
+                  setManualKeyInput(e.target.value);
+                  if (manualKeyError) setManualKeyError(null);
+                }}
+                placeholder={t.e2eeKeyPlaceholder}
+                autoComplete="off"
+                className="min-h-[46px] flex-1 rounded-xl border border-[#6EE7B7] dark:border-[#065F46] bg-white dark:bg-[#131926] px-3.5 font-mono text-xs text-[#0F172A] dark:text-[#F1F5F9] focus:border-[#059669] focus:outline-none focus:ring-2 focus:ring-[#059669]/20"
+              />
+              <button
+                type="submit"
+                disabled={!manualKeyInput.trim()}
+                className="inline-flex min-h-[46px] shrink-0 items-center justify-center gap-2 rounded-xl bg-[#059669] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#047857] disabled:opacity-50"
+              >
+                <KeyRound className="h-4 w-4" />
+                <span>{t.e2eeDecryptBtn}</span>
+              </button>
+            </div>
+
+            {manualKeyError && (
+              <p role="alert" className="text-xs font-medium text-[#991B1B] dark:text-[#FCA5A5]">
+                {manualKeyError}
+              </p>
+            )}
+          </form>
         )}
 
         {incoming.oneTime && !isDead && !downloadDone && (
@@ -696,18 +857,18 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
         )}
 
         {/* Inline safe preview for PDF & Images */}
-        {!isDead && !isPinLocked && incoming.previewable && showPreview && (
+        {!isDead && !isPinLocked && canPreview && showPreview && previewUrl && (
           <div className="mt-5 overflow-hidden rounded-2xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0B0F17]">
             {isImage ? (
               <img
                 src={previewUrl}
-                alt={incoming.fileName}
+                alt={effectiveName}
                 className="mx-auto max-h-80 w-auto object-contain"
               />
             ) : isPdf ? (
               <iframe
                 src={previewUrl}
-                title={incoming.fileName}
+                title={effectiveName}
                 className="h-80 w-full border-0 bg-white"
               />
             ) : null}
@@ -715,12 +876,12 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
         )}
 
         {/* Matrix download progress */}
-        {downloading && (
+        {(downloading || decrypting) && (
           <div className="mt-5 flex flex-col sm:flex-row items-center gap-5 rounded-2xl bg-[#F8FAFC] dark:bg-[#0B0F17] p-4 border border-[#EEF0F4] dark:border-[#1E293B]">
             <MatrixTransferLoader progress={downloadProgress} complete={false} size="sm" />
             <div className="w-full flex-1 space-y-2">
               <div className="flex items-center justify-between text-xs font-medium text-[#0F172A] dark:text-[#F1F5F9] tabular-nums">
-                <span>{t.downloadingFile}</span>
+                <span>{decrypting ? t.e2eeDecrypting : t.downloadingFile}</span>
                 <span>
                   {downloadProgress}% · {formatBytes(downloadedBytes)} / {formatBytes(incoming.size)}
                 </span>
@@ -738,7 +899,7 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
         {downloadDone && (
           <div className="mt-5 flex items-center gap-4 rounded-2xl bg-[#D1FAE5]/70 dark:bg-[#064E3B]/40 px-4 py-3.5 text-sm font-semibold text-[#065F46] dark:text-[#6EE7B7]">
             <MatrixTransferLoader progress={100} complete size="sm" tone="auto" />
-            <span>{t.savedSuccess}</span>
+            <span>{incoming.encrypted ? t.e2eeDecryptedSuccess : t.savedSuccess}</span>
           </div>
         )}
 
@@ -753,23 +914,29 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
 
         {/* Action buttons */}
         <div className="mt-6 flex flex-col sm:flex-row gap-3">
-          {!isDead && !isPinLocked && (
+          {!isDead && !isPinLocked && !isKeyMissing && (
             <button
               type="button"
               onClick={handleDownload}
-              disabled={downloading}
+              disabled={downloading || decrypting}
               className="inline-flex min-h-[50px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#1D4ED8] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] active:scale-[0.98] disabled:opacity-60"
             >
-              {downloading ? (
+              {downloading || decrypting ? (
                 <Loader2 className="h-5 w-5 animate-spin" />
               ) : (
                 <Download className="h-5 w-5" />
               )}
-              <span>{downloadDone ? t.downloadAgain : t.downloadFile}</span>
+              <span>
+                {downloadDone
+                  ? t.downloadAgain
+                  : incoming.encrypted
+                    ? t.e2eeDecryptBtn
+                    : t.downloadFile}
+              </span>
             </button>
           )}
 
-          {!isDead && !isPinLocked && incoming.previewable && (
+          {!isDead && !isPinLocked && canPreview && (
             <button
               type="button"
               onClick={() => setShowPreview((p) => !p)}
@@ -784,6 +951,14 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
             type="button"
             onClick={() => {
               setIncoming(null);
+              setEncryptionKey(null);
+              setManualKeyInput('');
+              setManualKeyError(null);
+              setDecryptedMeta(null);
+              setDecryptedBlobUrl((prev) => {
+                if (prev) URL.revokeObjectURL(prev);
+                return null;
+              });
               setUnlockToken(null);
               setPinInput('');
               setUnlockError(null);

@@ -7,6 +7,7 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 - **Instant QR File Transfer** — Upload files from one phone and share via a scannable QR code or 6-character transfer code.
 - **Password-Protected Transfers (4–6 digit PIN)** — Optionally lock any PDF or file with a numeric PIN so receivers must unlock it after scanning before previewing or downloading.
 - **Multi-file & ZIP Bundling** — Select or drop up to 20 photos, PDFs, or files together to automatically bundle them into one downloadable ZIP archive under a single QR code.
+- **End-to-End Encryption (E2EE)** — Encrypts single files and multi-file ZIP bundles right inside the sender's browser using Web Crypto AES-256-GCM before upload; the decryption key lives only in the QR code URL fragment (`#k=...`) so the server never sees file contents, original filenames, or keys.
 - **Built-in Scanner** — Scan live using the phone camera (`jsQR`), decode a QR image from the gallery, or enter the code manually.
 - **Custom QR Code Designer** — Reshape generated QR codes with 5 module styles (`Classic`, `Rounded`, `Dots`, `Diamond`, `Pillars`), 3 corner eye styles (`Square`, `Soft`, `Circle`), 6 color themes, optional center badges (`QR`, `PDF`), and 1024×1024 PNG export.
 - **Real-Time Transfer Updates** — Live WebSocket updates (`ws`) keep sender and receiver synced on delivery status.
@@ -23,7 +24,8 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 
 - **Frontend:** React 19, TypeScript, Vite 8, Tailwind CSS v4, Framer Motion, Lucide React
 - **QR & Scanning:** `qrcode`, `jsqr`
-- **Backend:** Express 4, Multer (file uploads), Archiver (ZIP bundling), WebSockets (`ws`)
+- **Encryption & Bundling:** Web Crypto API (`AES-256-GCM`), `fflate` (client-side ZIP bundling before encryption)
+- **Backend:** Express 4, Multer (file uploads), Archiver (server-side ZIP bundling), WebSockets (`ws`)
 - **PWA:** `vite-plugin-pwa`
 
 ## Project Structure
@@ -49,7 +51,7 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 │   │   ├── InstallAppBanner.tsx  # Dismissible mobile install banner
 │   │   └── OfflineIndicator.tsx  # Network connectivity banner
 │   ├── hooks/              # PWA install, online status, and WebSocket transfer hooks
-│   └── lib/                # Bilingual copy (i18n) and formatting utilities
+│   └── lib/                # Bilingual copy (i18n), formatting utilities, and browser E2EE (`e2ee.ts`)
 ├── server.ts               # Express API, WebSocket server, upload handling & auth storage
 ├── vite.config.ts          # Vite + PWA configuration
 ├── metadata.json           # App metadata & camera permission
@@ -81,14 +83,14 @@ Copy `.env.example` to configure optional runtime settings:
 
 - Passwords and optional transfer PINs are salted and hashed with Node `crypto.scryptSync` and verified using `crypto.timingSafeEqual`.
 - PIN-protected transfers enforce server-side lockout/cooldowns against guessing and require a short-lived unlock token (kept in client memory) for both preview and download.
+- When E2EE is enabled (default on supported browsers), files and multi-file bundles are encrypted client-side with AES-256-GCM (`src/lib/e2ee.ts`). Decryption keys are placed solely in the URL fragment (`#k=...`), never transmitted to the server, never written to `localStorage`/`sessionStorage`, and held strictly in React memory. Server-side `/preview` is disabled for encrypted blobs; receivers decrypt and preview locally from `blob:` URLs, and AES-GCM authentication detects tampering or incorrect keys.
 - Bearer session tokens are stored hashed on the server and kept strictly in client memory (never persisted in `localStorage` or `sessionStorage`).
 - Uploaded files and server-side state are stored in the OS temporary directory with path-traversal protection.
 
 ## Planned Roadmap
 
 1. **One-time self-destruct & custom expiry** — Configure download limits and expiry windows.
-2. **End-to-end encryption (E2EE)** — Encrypt files in the browser before upload.
-3. **Direct P2P WebRTC mode** — Transfer large files directly on the same network.
+2. **Direct P2P WebRTC mode** — Transfer large files directly on the same network.
 
 ## License
 

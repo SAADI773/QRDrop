@@ -71,6 +71,7 @@ interface StoredTransfer {
   createdAt: number;
   expiresAt: number;
   oneTime: boolean;
+  encrypted?: boolean;
   bundleCount?: number;
   bundleFiles?: string[];
   pinHash?: string; // scrypt salt:hash for optional 4-6 digit PIN
@@ -356,6 +357,7 @@ function toPublicTransfer(record: StoredTransfer): TransferInfo {
     expiresAt: record.expiresAt,
     oneTime: record.oneTime,
     protected: Boolean(record.pinHash),
+    encrypted: Boolean(record.encrypted),
     bundleCount: record.bundleCount,
     bundleFiles: record.bundleFiles,
     senderDevice: record.senderDevice,
@@ -363,7 +365,7 @@ function toPublicTransfer(record: StoredTransfer): TransferInfo {
     downloadCount: record.downloadCount,
     scanCount: record.scanCount,
     lastReceiverDevice: record.lastReceiverDevice,
-    previewable: SAFE_PREVIEW_MIMES.has(record.mimeType),
+    previewable: !record.encrypted && SAFE_PREVIEW_MIMES.has(record.mimeType),
     events: record.events.slice(-20),
   };
 }
@@ -1224,6 +1226,7 @@ app.post('/api/transfers', (req: Request, res: Response) => {
     const allowedTtls = new Set([15, 30, 60]);
     const ttlMinutes = allowedTtls.has(ttlRaw) ? ttlRaw : settings.defaultTtlMinutes;
     const oneTime = req.body?.oneTime === 'true' || req.body?.oneTime === '1';
+    const isEncrypted = req.body?.encrypted === 'true' || req.body?.encrypted === '1';
     const rawPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     let pinHash: string | undefined;
     if (rawPin.length > 0) {
@@ -1249,11 +1252,16 @@ app.post('/api/transfers', (req: Request, res: Response) => {
 
     if (uploadedFiles.length === 1) {
       const single = uploadedFiles[0];
-      finalFileName = decodeOriginalFilename(single.originalname);
-      finalMimeType =
-        typeof single.mimetype === 'string' && single.mimetype.length > 0 && single.mimetype.length <= 120
-          ? single.mimetype.toLowerCase()
-          : 'application/octet-stream';
+      if (isEncrypted) {
+        finalFileName = `encrypted-${code}.qrenc`;
+        finalMimeType = 'application/octet-stream';
+      } else {
+        finalFileName = decodeOriginalFilename(single.originalname);
+        finalMimeType =
+          typeof single.mimetype === 'string' && single.mimetype.length > 0 && single.mimetype.length <= 120
+            ? single.mimetype.toLowerCase()
+            : 'application/octet-stream';
+      }
       finalSize = single.size;
       finalStoredFileName = single.filename;
     } else {
@@ -1304,6 +1312,7 @@ app.post('/api/transfers', (req: Request, res: Response) => {
       createdAt: now,
       expiresAt: now + ttlMinutes * 60 * 1000,
       oneTime,
+      encrypted: isEncrypted && uploadedFiles.length === 1,
       bundleCount,
       bundleFiles,
       pinHash,
@@ -1328,7 +1337,11 @@ app.post('/api/transfers', (req: Request, res: Response) => {
     transfers.set(code, record);
     addAudit(
       'transfer',
-      bundleCount ? `ZIP bundle uploaded (${bundleCount} files)` : 'File uploaded',
+      isEncrypted && uploadedFiles.length === 1
+        ? 'Encrypted (E2EE) transfer uploaded'
+        : bundleCount
+          ? `ZIP bundle uploaded (${bundleCount} files)`
+          : 'File uploaded',
       auth?.user.email || senderDevice,
       `${code} (${record.fileName})`,
     );
@@ -1485,7 +1498,7 @@ app.get('/api/transfers/:code/preview', (req: Request, res: Response) => {
     return;
   }
 
-  if (!SAFE_PREVIEW_MIMES.has(record.mimeType)) {
+  if (record.encrypted || !SAFE_PREVIEW_MIMES.has(record.mimeType)) {
     res.status(415).json({ error: 'PREVIEW_UNSUPPORTED' });
     return;
   }

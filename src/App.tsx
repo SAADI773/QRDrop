@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { COPY } from './lib/i18n.ts';
 import { extractTransferCode, formatBytes, formatRelativeTime } from './lib/format.ts';
+import { extractKeyFromInput } from './lib/e2ee.ts';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { InstallAppBanner } from './components/InstallAppBanner.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
@@ -107,6 +108,15 @@ function readReceiveParamFromUrl(): string | null {
   return null;
 }
 
+function readReceiveKeyFromHash(): string | null {
+  try {
+    if (!window.location.hash) return null;
+    return extractKeyFromInput(window.location.hash);
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
   const [lang, setLang] = useState<Language>(readInitialLang);
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
@@ -122,6 +132,9 @@ export default function App() {
   const [pendingReceiveCode, setPendingReceiveCode] = useState<string | null>(() =>
     readReceiveParamFromUrl(),
   );
+  const [pendingReceiveKey, setPendingReceiveKey] = useState<string | null>(() =>
+    readReceiveKeyFromHash(),
+  );
   const [activeTab, setActiveTab] = useState<ActiveTab>(() =>
     readReceiveParamFromUrl() ? 'scan' : 'home',
   );
@@ -129,6 +142,9 @@ export default function App() {
 
   const [activeTransfer, setActiveTransfer] = useState<TransferInfo | null>(null);
   const [activeDeleteToken, setActiveDeleteToken] = useState<string | null>(null);
+  // E2EE key & original filename kept strictly in React memory (never persisted on server or localStorage)
+  const [activeEncryptionKey, setActiveEncryptionKey] = useState<string | null>(null);
+  const [activeLocalDisplayName, setActiveLocalDisplayName] = useState<string | null>(null);
 
   const t = COPY[lang];
   const isUr = lang === 'ur';
@@ -186,12 +202,14 @@ export default function App() {
 
   const handleConsumeInitialCode = useCallback(() => {
     setPendingReceiveCode(null);
+    setPendingReceiveKey(null);
     try {
       const url = new URL(window.location.href);
-      if (url.searchParams.has('receive') || url.searchParams.has('code')) {
+      if (url.searchParams.has('receive') || url.searchParams.has('code') || url.hash.includes('k=')) {
         url.searchParams.delete('receive');
         url.searchParams.delete('code');
-        window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+        url.hash = '';
+        window.history.replaceState({}, '', url.pathname + url.search);
       }
     } catch {
       // Ignore history API issues
@@ -205,10 +223,20 @@ export default function App() {
     });
   }, []);
 
-  const handleTransferCreated = useCallback((transfer: TransferInfo, deleteToken: string) => {
-    setActiveTransfer(transfer);
-    setActiveDeleteToken(deleteToken);
-  }, []);
+  const handleTransferCreated = useCallback(
+    (
+      transfer: TransferInfo,
+      deleteToken: string,
+      encryptionKey?: string | null,
+      localDisplayName?: string | null,
+    ) => {
+      setActiveTransfer(transfer);
+      setActiveDeleteToken(deleteToken);
+      setActiveEncryptionKey(encryptionKey ?? null);
+      setActiveLocalDisplayName(localDisplayName ?? null);
+    },
+    [],
+  );
 
   const handleTransferUpdated = useCallback((transfer: TransferInfo) => {
     setActiveTransfer((prev) => (prev && prev.code === transfer.code ? transfer : prev));
@@ -230,6 +258,8 @@ export default function App() {
   const handleClearActive = useCallback(() => {
     setActiveTransfer(null);
     setActiveDeleteToken(null);
+    setActiveEncryptionKey(null);
+    setActiveLocalDisplayName(null);
   }, []);
 
   const handleOpenFromHistory = useCallback(
@@ -246,6 +276,8 @@ export default function App() {
           const data = (await res.json()) as { transfer: TransferInfo };
           setActiveTransfer(data.transfer);
           setActiveDeleteToken(deleteToken || null);
+          setActiveEncryptionKey(null);
+          setActiveLocalDisplayName(null);
           setActiveTab('send');
         }
       } catch {
@@ -513,6 +545,8 @@ export default function App() {
                       lang={lang}
                       activeTransfer={activeTransfer}
                       activeDeleteToken={activeDeleteToken}
+                      activeEncryptionKey={activeEncryptionKey}
+                      activeLocalDisplayName={activeLocalDisplayName}
                       authToken={authToken}
                       systemSettings={authStatus?.settings ?? null}
                       qrDesign={qrDesign}
@@ -529,6 +563,7 @@ export default function App() {
                     <ScanView
                       t={t}
                       initialCode={pendingReceiveCode}
+                      initialKey={pendingReceiveKey}
                       onConsumeInitialCode={handleConsumeInitialCode}
                       onRecordHistory={handleRecordHistory}
                     />
