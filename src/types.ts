@@ -66,7 +66,7 @@ export interface AuthUser {
 
 export interface SystemSettings {
   maxFileSizeMb: number;
-  defaultTtlMinutes: 15 | 30 | 60;
+  defaultTtlMinutes: 10 | 60 | 1440;
   allowPublicUploads: boolean;
   requireAuthForUpload: boolean;
   allowGuestDemo: boolean;

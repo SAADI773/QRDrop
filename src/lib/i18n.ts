@@ -92,6 +92,11 @@ export interface Copy {
   e2eeServerBlindLabel: string;
   e2eeUnavailable: string;
   expiryLabel: string;
+  expiryOneDownload: string;
+  expiry10m: string;
+  expiry1h: string;
+  expiry24h: string;
+  expiryOneDownloadNote: string;
   minutes: string;
   uploadingLabel: string;
   uploadFailed: string;
@@ -233,7 +238,7 @@ export const COPY: Record<Language, Copy> = {
     cap2Title: '02. لائیو ترسیل کی رسید',
     cap2Desc: 'اپلوڈ ہوتے ہی جب دوسرا موبائل سکین اور ڈاؤنلوڈ کرتا ہے تو آپ کے فون پر اسی وقت سٹیٹس بدل جاتا ہے۔',
     cap3Title: '03. خودکار معیاد اور رازداری',
-    cap3Desc: 'فائلیں عارضی طور پر محفوظ رہتی ہیں اور مقررہ وقت یا ایک بار ڈاؤنلوڈ کے بعد حذف ہو جاتی ہیں۔',
+    cap3Desc: '1 ڈاؤنلوڈ (خودکار حذف)، 10 منٹ، 1 گھنٹہ یا 24 گھنٹے کی معیاد منتخب کریں۔',
     cap4Title: '04. کسی بھی دو موبائلوں میں کام کرے',
     cap4Desc: 'اینڈرائیڈ، آئی فون یا کمپیوٹر — بلٹ ان سکینر، فون کیمرے یا 6 حروف والے کوڈ سے فوراً فائل کھولیں۔',
     ctaHeading: 'فائل بھیجنے کے لیے تیار ہیں؟',
@@ -287,7 +292,12 @@ export const COPY: Record<Language, Copy> = {
     e2eeDecryptBtn: 'ڈکرپٹ اور کھولیں',
     e2eeServerBlindLabel: 'انکرپٹڈ فائل (نام اور مواد سرور سے مخفی)',
     e2eeUnavailable: 'اس براؤزر میں انکرپشن دستیاب نہیں۔',
-    expiryLabel: 'معیاد',
+    expiryLabel: 'لنک کب ختم ہو',
+    expiryOneDownload: '1 ڈاؤنلوڈ',
+    expiry10m: '10 منٹ',
+    expiry1h: '1 گھنٹہ',
+    expiry24h: '24 گھنٹے',
+    expiryOneDownloadNote: 'پہلا ڈاؤنلوڈ مکمل ہوتے ہی سرور سے خود بخود حذف ہو جائے گی (یا 24 گھنٹے بعد)۔',
     minutes: 'منٹ',
     uploadingLabel: 'فائل اپلوڈ ہو رہی ہے…',
     uploadFailed: 'اپلوڈ ناکام ہو گیا۔ دوبارہ کوشش کریں۔',
@@ -427,7 +437,7 @@ export const COPY: Record<Language, Copy> = {
     cap2Title: '02. Live delivery receipt',
     cap2Desc: 'Watch the sender screen update automatically the moment the other phone scans the code and completes the download.',
     cap3Title: '03. Auto-expiring privacy',
-    cap3Desc: 'Pick a 15, 30, or 60 minute timer or enable one-time transfer to remove the file immediately after the first save.',
+    cap3Desc: 'Choose whether a link self-destructs after 1 download, 10 minutes, 1 hour, or 24 hours.',
     cap4Title: '04. Works on any phone pair',
     cap4Desc: 'Android, iPhone, or desktop. Scan with the built-in camera reader, your phone camera app, or enter the 6-character pairing code.',
     ctaHeading: 'Ready to move your first file?',
@@ -481,7 +491,12 @@ export const COPY: Record<Language, Copy> = {
     e2eeDecryptBtn: 'Decrypt & unlock',
     e2eeServerBlindLabel: 'Encrypted file (contents & name hidden from server)',
     e2eeUnavailable: 'Encryption is not supported in this browser.',
-    expiryLabel: 'Expires in',
+    expiryLabel: 'Link expires after',
+    expiryOneDownload: '1 download',
+    expiry10m: '10 min',
+    expiry1h: '1 hour',
+    expiry24h: '24 hours',
+    expiryOneDownloadNote: 'Self-destructs immediately after the first download completes (or after 24 hours if unused).',
     minutes: 'min',
     uploadingLabel: 'Uploading file…',
     uploadFailed: 'Upload failed. Please try again.',

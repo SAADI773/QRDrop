@@ -14,9 +14,23 @@ export function formatBytes(bytes: number): string {
 
 export function formatCountdown(expiresAt: number, now: number): string {
   const diffSec = Math.max(0, Math.floor((expiresAt - now) / 1000));
-  const mins = Math.floor(diffSec / 60);
+  const hours = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
   const secs = diffSec % 60;
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatTtlLabel(minutes: number, lang: 'ur' | 'en'): string {
+  if (minutes === 1440) return lang === 'ur' ? '24 گھنٹے' : '24 hours';
+  if (minutes === 60) return lang === 'ur' ? '1 گھنٹہ' : '1 hour';
+  if (minutes >= 60 && minutes % 60 === 0) {
+    const hrs = minutes / 60;
+    return lang === 'ur' ? `${hrs} گھنٹے` : `${hrs} hours`;
+  }
+  return lang === 'ur' ? `${minutes} منٹ` : `${minutes} min`;
 }
 
 export function formatRelativeTime(timestamp: number, lang: 'ur' | 'en'): string {

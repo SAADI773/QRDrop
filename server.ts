@@ -83,11 +83,11 @@ interface StoredTransfer {
   deleteToken: string;
   status: TransferStatus;
   downloadCount: number;
+  activeDownloadCount: number;
   scanCount: number;
   lastReceiverDevice?: string;
   events: TransferEvent[];
   fileDeleted: boolean;
-  oneTimeCleanupTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface PersistedState {
@@ -98,7 +98,7 @@ interface PersistedState {
 
 const DEFAULT_SETTINGS: SystemSettings = {
   maxFileSizeMb: 50,
-  defaultTtlMinutes: 30,
+  defaultTtlMinutes: 60,
   allowPublicUploads: true,
   requireAuthForUpload: false,
   allowGuestDemo: true,
@@ -152,10 +152,19 @@ function loadStateFromDisk(): void {
       }
     }
     if (parsed.settings && typeof parsed.settings === 'object') {
-      settings = {
+      const merged = {
         ...DEFAULT_SETTINGS,
         ...parsed.settings,
       };
+      const rawTtl = Number(merged.defaultTtlMinutes);
+      if (rawTtl === 10 || rawTtl === 60 || rawTtl === 1440) {
+        merged.defaultTtlMinutes = rawTtl;
+      } else if (rawTtl === 15) {
+        merged.defaultTtlMinutes = 10;
+      } else {
+        merged.defaultTtlMinutes = 60;
+      }
+      settings = merged;
     }
     if (Array.isArray(parsed.auditLogs)) {
       auditLogs = parsed.auditLogs.slice(-200);
@@ -427,10 +436,6 @@ function isExpired(record: StoredTransfer): boolean {
 
 function expireRecord(record: StoredTransfer): void {
   if (record.status === 'expired' || record.status === 'deleted') return;
-  if (record.oneTimeCleanupTimer) {
-    clearTimeout(record.oneTimeCleanupTimer);
-    record.oneTimeCleanupTimer = undefined;
-  }
   record.status = 'expired';
   record.unlockTokens.clear();
   if (!record.fileDeleted) {
@@ -982,10 +987,6 @@ app.delete('/api/admin/transfers/:code', requireAdmin, (_req, res) => {
     return;
   }
 
-  if (record.oneTimeCleanupTimer) {
-    clearTimeout(record.oneTimeCleanupTimer);
-    record.oneTimeCleanupTimer = undefined;
-  }
   if (!record.fileDeleted) {
     safeUnlink(record.storedFileName);
     record.fileDeleted = true;
@@ -1129,7 +1130,7 @@ app.patch('/api/admin/settings', requireAdmin, (req, res) => {
   }
   if (body.defaultTtlMinutes !== undefined) {
     const val = Number(body.defaultTtlMinutes);
-    if (val === 15 || val === 30 || val === 60) settings.defaultTtlMinutes = val;
+    if (val === 10 || val === 60 || val === 1440) settings.defaultTtlMinutes = val;
   }
   if (typeof body.allowPublicUploads === 'boolean') {
     settings.allowPublicUploads = body.allowPublicUploads;
@@ -1223,9 +1224,13 @@ app.post('/api/transfers', (req: Request, res: Response) => {
     }
 
     const ttlRaw = Number(req.body?.ttlMinutes);
-    const allowedTtls = new Set([15, 30, 60]);
-    const ttlMinutes = allowedTtls.has(ttlRaw) ? ttlRaw : settings.defaultTtlMinutes;
+    const allowedTtls = new Set([10, 60, 1440]);
     const oneTime = req.body?.oneTime === 'true' || req.body?.oneTime === '1';
+    const ttlMinutes = allowedTtls.has(ttlRaw)
+      ? ttlRaw
+      : oneTime
+        ? 1440
+        : settings.defaultTtlMinutes;
     const isEncrypted = req.body?.encrypted === 'true' || req.body?.encrypted === '1';
     const rawPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
     let pinHash: string | undefined;
@@ -1323,6 +1328,7 @@ app.post('/api/transfers', (req: Request, res: Response) => {
       deleteToken,
       status: 'active',
       downloadCount: 0,
+      activeDownloadCount: 0,
       scanCount: 0,
       events: [],
       fileDeleted: false,
@@ -1488,7 +1494,7 @@ app.get('/api/transfers/:code/preview', (req: Request, res: Response) => {
   }
 
   const record = transfers.get(code);
-  if (!record || isExpired(record) || record.fileDeleted || record.status === 'deleted') {
+  if (!record || isExpired(record) || record.fileDeleted || record.status === 'deleted' || (record.oneTime && record.downloadCount >= 1)) {
     res.status(404).json({ error: 'NOT_FOUND' });
     return;
   }
@@ -1551,8 +1557,13 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
     return;
   }
 
-  if (record.fileDeleted || record.status === 'deleted') {
+  if (record.fileDeleted || record.status === 'deleted' || (record.oneTime && record.downloadCount >= 1)) {
     res.status(410).json({ error: 'DELETED' });
+    return;
+  }
+
+  if (record.oneTime && record.activeDownloadCount >= 1) {
+    res.status(409).json({ error: 'DOWNLOAD_IN_PROGRESS' });
     return;
   }
 
@@ -1584,9 +1595,18 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
   res.setHeader('X-File-Mime', record.mimeType);
 
   let streamFinished = false;
+  let released = false;
+  record.activeDownloadCount += 1;
+  const releaseActiveDownload = () => {
+    if (!released) {
+      released = true;
+      record.activeDownloadCount = Math.max(0, record.activeDownloadCount - 1);
+    }
+  };
   const stream = fs.createReadStream(filePath);
 
   stream.on('error', () => {
+    releaseActiveDownload();
     if (!res.headersSent) {
       res.status(500).json({ error: 'STREAM_ERROR' });
     }
@@ -1594,33 +1614,31 @@ app.get('/api/transfers/:code/download', (req: Request, res: Response) => {
 
   res.on('finish', () => {
     streamFinished = true;
+    releaseActiveDownload();
     record.downloadCount += 1;
     record.status = 'completed';
     pushEvent(record, 'completed', device);
+    addAudit('transfer', 'File downloaded', device, `${code} (${record.fileName})`);
+
+    if (record.oneTime) {
+      if (!record.fileDeleted) {
+        safeUnlink(record.storedFileName);
+        record.fileDeleted = true;
+      }
+      record.status = 'deleted';
+      record.unlockTokens.clear();
+      pushEvent(record, 'deleted');
+      addAudit('transfer', 'One-time transfer self-destructed', device, code);
+    }
+
     broadcastTransfer(code, {
       type: 'transfer:updated',
       transfer: toPublicTransfer(record),
     });
-    addAudit('transfer', 'File downloaded', device, `${code} (${record.fileName})`);
-
-    if (record.oneTime && !record.fileDeleted && !record.oneTimeCleanupTimer) {
-      record.oneTimeCleanupTimer = setTimeout(() => {
-        if (!record.fileDeleted) {
-          safeUnlink(record.storedFileName);
-          record.fileDeleted = true;
-        }
-        record.status = 'deleted';
-        record.unlockTokens.clear();
-        pushEvent(record, 'deleted');
-        broadcastTransfer(code, {
-          type: 'transfer:updated',
-          transfer: toPublicTransfer(record),
-        });
-      }, 4000);
-    }
   });
 
   res.on('close', () => {
+    releaseActiveDownload();
     if (!streamFinished) {
       stream.destroy();
       if (record.status === 'downloading') {
@@ -1653,11 +1671,6 @@ app.delete('/api/transfers/:code', (req: Request, res: Response) => {
   if (!safeCompareStrings(provided, record.deleteToken)) {
     res.status(403).json({ error: 'FORBIDDEN' });
     return;
-  }
-
-  if (record.oneTimeCleanupTimer) {
-    clearTimeout(record.oneTimeCleanupTimer);
-    record.oneTimeCleanupTimer = undefined;
   }
 
   if (!record.fileDeleted) {

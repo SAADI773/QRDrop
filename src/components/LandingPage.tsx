@@ -314,7 +314,7 @@ export function LandingPage({ t, lang, isSignedIn, onNavigate, onReplayBoot, onT
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-6 pt-2 border-b border-[#E4E7EC] dark:border-[#1E293B] pb-8">
           {[
             { value: '50 MB', label: t.specMaxSizeLabel },
-            { value: '15–60 min', label: t.specExpiryLabel },
+            { value: '10m–24h', label: t.specExpiryLabel },
             { value: '0', label: t.specAccountsLabel },
             { value: 'Live', label: t.specSyncLabel },
           ].map((stat, idx) => (

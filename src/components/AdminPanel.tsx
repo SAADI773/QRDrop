@@ -16,7 +16,7 @@ import {
   Trash2,
   Users,
 } from 'lucide-react';
-import { formatBytes, formatClockTime, formatCodeDisplay, formatCountdown, formatRelativeTime } from '../lib/format.ts';
+import { formatBytes, formatClockTime, formatCodeDisplay, formatCountdown, formatRelativeTime, formatTtlLabel } from '../lib/format.ts';
 import { FileTypeIcon } from './FileTypeIcon.tsx';
 import type {
   AdminOverview,
@@ -476,7 +476,7 @@ export function AdminPanel({ lang, currentUser, authToken, onSettingsChanged }: 
                   <div className="flex items-center justify-between py-1.5">
                     <span>{isUr ? 'ڈیفالٹ معیاد' : 'Default expiry'}</span>
                     <span dir="ltr" className="font-mono font-semibold tabular-nums">
-                      {overview.settings.defaultTtlMinutes} min
+                      {formatTtlLabel(overview.settings.defaultTtlMinutes, lang)}
                     </span>
                   </div>
                 </div>
@@ -760,18 +760,18 @@ export function AdminPanel({ lang, currentUser, authToken, onSettingsChanged }: 
                 {isUr ? 'ڈیفالٹ معیاد' : 'Default expiry timer'}
               </label>
               <div className="mt-2 grid grid-cols-3 gap-1 rounded-xl bg-[#F1F5F9] dark:bg-[#0F1521] p-1">
-                {([15, 30, 60] as const).map((min) => (
+                {([10, 60, 1440] as const).map((min) => (
                   <button
                     key={min}
                     type="button"
                     onClick={() => setSettingsForm({ ...settingsForm, defaultTtlMinutes: min })}
-                    className={`min-h-[38px] rounded-lg text-xs font-semibold tabular-nums transition-colors ${
+                    className={`min-h-[38px] rounded-lg text-xs font-semibold tabular-nums transition-colors whitespace-nowrap ${
                       settingsForm.defaultTtlMinutes === min
                         ? 'bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F1F5F9] shadow-sm'
                         : 'text-[#5B6678] dark:text-[#94A3B8]'
                     }`}
                   >
-                    {min} min
+                    {formatTtlLabel(min, lang)}
                   </button>
                 ))}
               </div>

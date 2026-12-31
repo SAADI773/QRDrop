@@ -8,6 +8,7 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 - **Password-Protected Transfers (4–6 digit PIN)** — Optionally lock any PDF or file with a numeric PIN so receivers must unlock it after scanning before previewing or downloading.
 - **Multi-file & ZIP Bundling** — Select or drop up to 20 photos, PDFs, or files together to automatically bundle them into one downloadable ZIP archive under a single QR code.
 - **End-to-End Encryption (E2EE)** — Encrypts single files and multi-file ZIP bundles right inside the sender's browser using Web Crypto AES-256-GCM before upload; the decryption key lives only in the QR code URL fragment (`#k=...`) so the server never sees file contents, original filenames, or keys.
+- **One-Time Self-Destruct & Custom Expiry** — Choose whether a transfer link expires after **1 download** (immediately deletes the file upon completion), **10 minutes**, **1 hour**, or **24 hours**.
 - **Built-in Scanner** — Scan live using the phone camera (`jsQR`), decode a QR image from the gallery, or enter the code manually.
 - **Custom QR Code Designer** — Reshape generated QR codes with 5 module styles (`Classic`, `Rounded`, `Dots`, `Diamond`, `Pillars`), 3 corner eye styles (`Square`, `Soft`, `Circle`), 6 color themes, optional center badges (`QR`, `PDF`), and 1024×1024 PNG export.
 - **Real-Time Transfer Updates** — Live WebSocket updates (`ws`) keep sender and receiver synced on delivery status.
@@ -89,8 +90,7 @@ Copy `.env.example` to configure optional runtime settings:
 
 ## Planned Roadmap
 
-1. **One-time self-destruct & custom expiry** — Configure download limits and expiry windows.
-2. **Direct P2P WebRTC mode** — Transfer large files directly on the same network.
+1. **Direct P2P WebRTC mode** — Transfer large files directly on the same network.
 
 ## License
 
