@@ -1,17 +1,29 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
+  BadgeCheck,
   Eye,
   EyeOff,
   Loader2,
   LogOut,
+  Mail,
   Shield,
   UserCheck,
   UserPlus,
+  X,
 } from 'lucide-react';
 import type { AuthPublicStatus, AuthUser, Language } from '../types.ts';
 
-interface Props {
+type EmailCheckStatus = 'idle' | 'checking' | 'invalid' | 'admin' | 'verified' | 'new';
+
+interface EmailCheckResult {
+  status: EmailCheckStatus;
+  needsPasswordSetup: boolean;
+  name?: string;
+}
+
+interface AuthFormProps {
   lang: Language;
   user: AuthUser | null;
   authStatus: AuthPublicStatus | null;
@@ -20,11 +32,10 @@ interface Props {
   onLogout: () => void;
   onOpenAdmin: () => void;
   onRefreshStatus: () => void;
+  onClose?: () => void;
 }
 
-type AuthMode = 'login' | 'register' | 'admin-setup';
-
-export function AuthView({
+export function AuthModalContent({
   lang,
   user,
   authStatus,
@@ -33,17 +44,68 @@ export function AuthView({
   onLogout,
   onOpenAdmin,
   onRefreshStatus,
-}: Props) {
+  onClose,
+}: AuthFormProps) {
   const isUr = lang === 'ur';
-  const adminNeedsSetup = authStatus ? !authStatus.adminConfigured : false;
 
-  const [mode, setMode] = useState<AuthMode>(() => (adminNeedsSetup ? 'admin-setup' : 'login'));
-  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
+  const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [checkResult, setCheckResult] = useState<EmailCheckResult>({
+    status: 'idle',
+    needsPasswordSetup: false,
+  });
+
+  // Live debounced email status detection as the user types
+  useEffect(() => {
+    const trimmed = email.trim().toLowerCase();
+    if (!trimmed) {
+      setCheckResult({ status: 'idle', needsPasswordSetup: false });
+      return;
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setCheckResult({ status: 'invalid', needsPasswordSetup: false });
+      return;
+    }
+
+    let cancelled = false;
+    setCheckResult((prev) => ({ ...prev, status: 'checking' }));
+
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(
+          `/api/auth/check-email?email=${encodeURIComponent(trimmed)}`,
+        );
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          status: 'invalid' | 'admin' | 'verified' | 'new';
+          needsPasswordSetup: boolean;
+          name?: string;
+        };
+        if (!cancelled) {
+          setCheckResult({
+            status: data.status,
+            needsPasswordSetup: Boolean(data.needsPasswordSetup),
+            name: data.name,
+          });
+        }
+      } catch {
+        if (!cancelled) {
+          setCheckResult({ status: 'idle', needsPasswordSetup: false });
+        }
+      }
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [email]);
 
   const errorText = (code: string): string => {
     switch (code) {
@@ -52,23 +114,25 @@ export function AuthView({
       case 'INVALID_NAME':
         return isUr ? 'براہ کرم کم از کم 2 حروف کا نام درج کریں۔' : 'Name must be at least 2 characters.';
       case 'WEAK_PASSWORD':
-        return isUr
-          ? mode === 'admin-setup'
+        return checkResult.status === 'admin' && checkResult.needsPasswordSetup
+          ? isUr
             ? 'ایڈمن پاس ورڈ کم از کم 8 حروف کا ہونا چاہیے۔'
-            : 'پاس ورڈ کم از کم 6 حروف کا ہونا چاہیے۔'
-          : mode === 'admin-setup'
-            ? 'Admin password must be at least 8 characters.'
+            : 'Admin password must be at least 8 characters.'
+          : isUr
+            ? 'پاس ورڈ کم از کم 6 حروف کا ہونا چاہیے۔'
             : 'Password must be at least 6 characters.';
       case 'EMAIL_EXISTS':
-        return isUr ? 'یہ ای میل پہلے سے رجسٹرڈ ہے۔' : 'An account with this email already exists.';
+        return isUr ? 'یہ ای میل پہلے سے رجسٹرڈ ہے۔' : 'This email is already registered.';
       case 'INVALID_CREDENTIALS':
         return isUr ? 'ای میل یا پاس ورڈ غلط ہے۔' : 'Incorrect email or password.';
       case 'ACCOUNT_SUSPENDED':
         return isUr ? 'آپ کا اکاؤنٹ معطل کر دیا گیا ہے۔' : 'This account has been suspended by an administrator.';
+      case 'NOT_ADMIN_EMAIL':
+        return isUr ? 'یہ ایڈمن ای میل نہیں ہے۔' : 'This email is not authorized as administrator.';
       case 'ADMIN_ALREADY_CONFIGURED':
-        return isUr ? 'ایڈمن اکاؤنٹ پہلے ہی سیٹ اپ ہو چکا ہے۔' : 'An admin account has already been configured. Please sign in.';
+        return isUr ? 'پاس ورڈ پہلے سے محفوظ ہے۔ براہ کرم لاگ ان کریں۔' : 'Password already set. Please sign in.';
       case 'GUEST_DISABLED':
-        return isUr ? 'ڈیمو گیسٹ لاگ ان ایڈمن کی جانب سے بند ہے۔' : 'Guest demo login is currently disabled by the administrator.';
+        return isUr ? 'ڈیمو گیسٹ لاگ ان بند ہے۔' : 'Guest demo login is currently disabled.';
       default:
         return isUr ? 'کارروائی مکمل نہیں ہو سکی۔ دوبارہ کوشش کریں۔' : 'Could not complete request. Please try again.';
     }
@@ -77,24 +141,41 @@ export function AuthView({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    if (checkResult.status === 'invalid' || checkResult.status === 'idle') {
+      setError(errorText('INVALID_EMAIL'));
+      return;
+    }
+
     setLoading(true);
 
-    const endpoint =
-      mode === 'admin-setup'
-        ? '/api/auth/admin-setup'
-        : mode === 'register'
-          ? '/api/auth/register'
-          : '/api/auth/login';
+    let endpoint = '/api/auth/login';
+    let payload: Record<string, string> = {
+      email: email.trim().toLowerCase(),
+      password,
+    };
+
+    if (checkResult.status === 'admin' && checkResult.needsPasswordSetup) {
+      endpoint = '/api/auth/admin-setup';
+      payload = {
+        name: name.trim() || 'Administrator',
+        email: email.trim().toLowerCase(),
+        password,
+      };
+    } else if (checkResult.status === 'new') {
+      endpoint = '/api/auth/register';
+      payload = {
+        name: name.trim(),
+        email: email.trim().toLowerCase(),
+        password,
+      };
+    }
 
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          mode === 'login'
-            ? { email: email.trim(), password }
-            : { name: name.trim(), email: email.trim(), password },
-        ),
+        body: JSON.stringify(payload),
       });
       const data = (await res.json()) as { user?: AuthUser; token?: string; error?: string };
       if (!res.ok || !data.user || !data.token) {
@@ -104,6 +185,7 @@ export function AuthView({
       onRefreshStatus();
       onAuthSuccess(data.user, data.token);
       setPassword('');
+      onClose?.();
     } catch {
       setError(errorText('UNKNOWN'));
     } finally {
@@ -122,6 +204,7 @@ export function AuthView({
         return;
       }
       onAuthSuccess(data.user, data.token);
+      onClose?.();
     } catch {
       setError(errorText('UNKNOWN'));
     } finally {
@@ -137,154 +220,214 @@ export function AuthView({
           headers: { Authorization: `Bearer ${authToken}` },
         });
       } catch {
-        // Proceed with local sign-out regardless
+        // Proceed with local sign-out
       }
     }
     onLogout();
+    onClose?.();
   };
 
   // Signed-in profile card
   if (user) {
     const roleLabel =
       user.role === 'admin'
-        ? isUr ? 'ایڈمنسٹریٹر' : 'Administrator'
+        ? isUr ? 'ایڈمن' : 'Admin'
         : user.role === 'guest'
           ? isUr ? 'ڈیمو گیسٹ' : 'Demo Guest'
-          : isUr ? 'ڈیمو یوزر' : 'Demo Member';
+          : isUr ? 'تصدیق شدہ صارف' : 'Verified User';
 
     return (
-      <div className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-6 sm:p-8">
-        <div className="flex flex-wrap items-start justify-between gap-4 pb-6 border-b border-[#EEF0F4] dark:border-[#1E293B]">
-          <div className="flex items-center gap-4 min-w-0">
-            <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-[#1D4ED8]/10 text-[#1D4ED8] dark:bg-[#3B82F6]/20 dark:text-[#93C5FD]">
-              {user.role === 'admin' ? <Shield className="h-7 w-7" /> : <UserCheck className="h-7 w-7" />}
+      <div>
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#1D4ED8]/10 text-[#1D4ED8] dark:bg-[#3B82F6]/20 dark:text-[#93C5FD]">
+              {user.role === 'admin' ? <Shield className="h-6 w-6" /> : <BadgeCheck className="h-6 w-6" />}
             </div>
             <div className="min-w-0">
-              <h1 className="text-xl font-bold text-[#0F172A] dark:text-[#F1F5F9] truncate">
+              <h2 className="text-lg font-bold text-[#0F172A] dark:text-[#F1F5F9] truncate">
                 {user.name}
-              </h1>
-              <div className="mt-0.5 text-sm text-[#5B6678] dark:text-[#94A3B8] truncate">
+              </h2>
+              <div className="text-xs text-[#5B6678] dark:text-[#94A3B8] truncate">
                 {user.email}
               </div>
               <div className="mt-1 flex items-center gap-2 text-xs text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
                 <span className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">{roleLabel}</span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  {user.transfersCount} {isUr ? 'فائلیں بھیجی گئیں' : 'transfers sent'}
+                  {user.transfersCount} {isUr ? 'فائلیں' : 'transfers'}
                 </span>
               </div>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleSignOutClick}
-            className="inline-flex min-h-[42px] items-center gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] px-4 py-2 text-xs font-semibold text-[#334155] dark:text-[#CBD5E1] transition-colors hover:bg-[#FEF2F2] hover:text-[#B91C1C] hover:border-[#FCA5A5] dark:hover:bg-[#7F1D1D]/25 dark:hover:text-[#FCA5A5]"
-          >
-            <LogOut className="h-4 w-4" />
-            <span>{isUr ? 'لاگ آؤٹ' : 'Sign out'}</span>
-          </button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[#5B6678] hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          )}
         </div>
 
-        <div className="mt-6 space-y-4">
-          <p className="text-sm leading-relaxed text-[#5B6678] dark:text-[#94A3B8]">
-            {isUr
-              ? 'آپ کا سیشن محفوظ طور پر فعال ہے۔ یہ سیشن براؤزر میموری میں رہتا ہے اور سائن آؤٹ یا ٹیب بند کرنے پر خودکار ختم ہو جاتا ہے۔'
-              : 'Your demo session is active and verified with a server-issued Bearer token held only in memory.'}
-          </p>
-
+        <div className="mt-6 flex flex-col gap-2.5">
           {user.role === 'admin' && (
             <button
               type="button"
-              onClick={onOpenAdmin}
-              className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#1D4ED8] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] active:scale-[0.98]"
+              onClick={() => {
+                onOpenAdmin();
+                onClose?.();
+              }}
+              className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#1D4ED8] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1E40AF] transition-colors"
             >
               <Shield className="h-4 w-4" />
               <span>{isUr ? 'ایڈمن پینل کھولیں' : 'Open Admin Console'}</span>
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={handleSignOutClick}
+            className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] px-5 py-2.5 text-sm font-semibold text-[#334155] dark:text-[#CBD5E1] transition-colors hover:bg-[#FEF2F2] hover:text-[#B91C1C] hover:border-[#FCA5A5] dark:hover:bg-[#7F1D1D]/25 dark:hover:text-[#FCA5A5]"
+          >
+            <LogOut className="h-4 w-4" />
+            <span>{isUr ? 'لاگ آؤٹ' : 'Sign out'}</span>
+          </button>
         </div>
       </div>
     );
   }
 
+  // Unified email-first Sign In / Register flow
+  const showNameField = checkResult.status === 'new';
+  const showPasswordField =
+    checkResult.status === 'admin' ||
+    checkResult.status === 'verified' ||
+    checkResult.status === 'new';
+
+  const submitLabel = (() => {
+    if (checkResult.status === 'admin') {
+      return checkResult.needsPasswordSetup
+        ? isUr ? 'پاس ورڈ سیٹ کریں اور ایڈمن کھولیں' : 'Set Password & Open Admin'
+        : isUr ? 'بطور ایڈمن لاگ ان کریں' : 'Sign in as Admin';
+    }
+    if (checkResult.status === 'verified') {
+      return isUr ? 'لاگ ان کریں' : 'Sign in';
+    }
+    if (checkResult.status === 'new') {
+      return isUr ? 'رجسٹر کر کے لاگ ان کریں' : 'Register & Sign in';
+    }
+    return isUr ? 'جاری رکھیں' : 'Continue';
+  })();
+
   return (
-    <div className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-6 sm:p-8">
-      <div className="max-w-md mx-auto">
-        <div className="text-center">
-          <h1 className="text-2xl font-bold tracking-tight text-[#0F172A] dark:text-[#F1F5F9]">
-            {mode === 'admin-setup'
-              ? isUr ? 'پہلا ایڈمن اکاؤنٹ سیٹ اپ کریں' : 'Claim First-Run Admin'
-              : mode === 'register'
-                ? isUr ? 'ڈیمو اکاؤنٹ بنائیں' : 'Create demo account'
-                : isUr ? 'اکاؤنٹ میں لاگ ان کریں' : 'Sign in to QR Drop'}
-          </h1>
-          <p className="mt-1.5 text-sm text-[#5B6678] dark:text-[#94A3B8]">
-            {mode === 'admin-setup'
-              ? isUr
-                ? 'پہلی بار ایڈمن پینل استعمال کرنے کے لیے اپنا ای میل اور کم از کم 8 حروف کا پاس ورڈ منتخب کریں۔'
-                : 'No admin passcode is configured yet. Create the administrator login once to lock and unlock the console.'
-              : isUr
-                ? 'ڈیمو آتھنٹیکیشن سسٹم — پاس ورڈ سرور پر محفوظ ہیش (scrypt) کے ساتھ تصدیق ہوتا ہے۔'
-                : 'Demo authentication with server-side salted scrypt password verification.'}
+    <div>
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold tracking-tight text-[#0F172A] dark:text-[#F1F5F9]">
+            {isUr ? 'سائن ان کریں' : 'Sign in'}
+          </h2>
+          <p className="mt-1 text-xs leading-relaxed text-[#5B6678] dark:text-[#94A3B8]">
+            {isUr
+              ? 'اپنا ای میل لکھیں — ایڈمن، تصدیق شدہ صارف یا نیا اکاؤنٹ خودکار پہچان لیا جائے گا۔'
+              : 'Enter your email — we automatically detect Admin, Verified, or New accounts.'}
           </p>
         </div>
 
-        {/* Mode selector tabs */}
-        <div className="mt-6 grid gap-1 rounded-xl bg-[#F1F5F9] dark:bg-[#0F1521] p-1"
-          style={{ gridTemplateColumns: adminNeedsSetup ? 'repeat(3, 1fr)' : 'repeat(2, 1fr)' }}
-        >
+        {onClose && (
           <button
             type="button"
-            onClick={() => {
-              setMode('login');
-              setError(null);
-            }}
-            className={`min-h-[40px] rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-              mode === 'login'
-                ? 'bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F1F5F9] shadow-sm'
-                : 'text-[#5B6678] dark:text-[#94A3B8]'
-            }`}
+            onClick={onClose}
+            aria-label="Close"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[#5B6678] hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
           >
-            {isUr ? 'لاگ ان' : 'Sign in'}
+            <X className="h-5 w-5" />
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('register');
-              setError(null);
-            }}
-            className={`min-h-[40px] rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-              mode === 'register'
-                ? 'bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F1F5F9] shadow-sm'
-                : 'text-[#5B6678] dark:text-[#94A3B8]'
-            }`}
-          >
-            {isUr ? 'رجسٹر' : 'Register'}
-          </button>
-          {adminNeedsSetup && (
-            <button
-              type="button"
-              onClick={() => {
-                setMode('admin-setup');
-                setError(null);
+        )}
+      </div>
+
+      <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+        {/* Email Input + Live Classification Indicator */}
+        <div>
+          <label className="block text-xs font-semibold text-[#334155] dark:text-[#CBD5E1] mb-1.5">
+            {isUr ? 'ای میل ایڈریس' : 'Email address'}
+          </label>
+          <div className="relative">
+            <Mail className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#94A3B8]" />
+            <input
+              type="email"
+              dir="ltr"
+              value={email}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (error) setError(null);
               }}
-              className={`min-h-[40px] rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                mode === 'admin-setup'
-                  ? 'bg-white dark:bg-[#1E293B] text-[#1D4ED8] dark:text-[#60A5FA] shadow-sm'
-                  : 'text-[#5B6678] dark:text-[#94A3B8]'
-              }`}
-            >
-              {isUr ? 'ایڈمن سیٹ اپ' : 'Admin setup'}
-            </button>
-          )}
+              required
+              autoFocus
+              autoComplete="email"
+              placeholder="name@example.com"
+              className="min-h-[48px] w-full rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] pl-10 pr-4 text-sm text-[#0F172A] dark:text-[#F1F5F9] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+            />
+          </div>
+
+          {/* Live Email Status Row (Zero-pill clean inline feedback) */}
+          <div className="mt-2 min-h-[22px] text-xs font-medium flex items-center gap-2">
+            {checkResult.status === 'checking' && (
+              <span className="inline-flex items-center gap-1.5 text-[#5B6678] dark:text-[#94A3B8]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>{isUr ? 'ای میل چیک ہو رہا ہے…' : 'Checking email…'}</span>
+              </span>
+            )}
+
+            {checkResult.status === 'admin' && (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">
+                <Shield className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {isUr
+                    ? checkResult.needsPasswordSetup
+                      ? 'ایڈمن — پہلی بار پاس ورڈ سیٹ کریں'
+                      : 'ایڈمن اکاؤنٹ'
+                    : checkResult.needsPasswordSetup
+                      ? 'Admin · Create your password to unlock console'
+                      : 'Admin'}
+                </span>
+              </span>
+            )}
+
+            {checkResult.status === 'verified' && (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#047857] dark:text-[#6EE7B7]">
+                <BadgeCheck className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {isUr
+                    ? `تصدیق شدہ صارف${checkResult.name ? ` · ${checkResult.name}` : ''}`
+                    : `Verified (Registered User)${checkResult.name ? ` · ${checkResult.name}` : ''}`}
+                </span>
+              </span>
+            )}
+
+            {checkResult.status === 'new' && (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#B45309] dark:text-[#FCD34D]">
+                <UserPlus className="h-3.5 w-3.5 shrink-0" />
+                <span>{isUr ? 'نیا ای میل — پہلے رجسٹر کریں' : 'New (Register First)'}</span>
+              </span>
+            )}
+          </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          {mode !== 'login' && (
-            <div>
+        {/* Dynamic Name field for New users */}
+        <AnimatePresence initial={false}>
+          {showNameField && (
+            <motion.div
+              key="field-name"
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18 }}
+            >
               <label className="block text-xs font-semibold text-[#334155] dark:text-[#CBD5E1] mb-1.5">
-                {isUr ? 'نام' : 'Full name'}
+                {isUr ? 'پورا نام' : 'Full name'}
               </label>
               <input
                 type="text"
@@ -294,103 +437,149 @@ export function AuthView({
                 placeholder={isUr ? 'مثال: احمد خان' : 'e.g. Alex Morgan'}
                 className="min-h-[46px] w-full rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] px-4 text-sm text-[#0F172A] dark:text-[#F1F5F9] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
               />
-            </div>
+            </motion.div>
           )}
+        </AnimatePresence>
 
-          <div>
-            <label className="block text-xs font-semibold text-[#334155] dark:text-[#CBD5E1] mb-1.5">
-              {isUr ? 'ای میل ایڈریس' : 'Email address'}
-            </label>
-            <input
-              type="email"
-              dir="ltr"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              required
-              autoComplete="email"
-              placeholder={mode === 'admin-setup' ? 'admin@example.com' : 'user@example.com'}
-              className="min-h-[46px] w-full rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] px-4 text-sm text-[#0F172A] dark:text-[#F1F5F9] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-[#334155] dark:text-[#CBD5E1] mb-1.5">
-              {isUr ? 'پاس ورڈ' : 'Password'}
-            </label>
-            <div className="relative">
-              <input
-                type={showPassword ? 'text' : 'password'}
-                dir="ltr"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-                minLength={mode === 'admin-setup' ? 8 : 6}
-                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-                placeholder={mode === 'admin-setup' ? 'Min 8 characters' : '••••••••'}
-                className="min-h-[46px] w-full rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] pl-4 pr-11 text-sm text-[#0F172A] dark:text-[#F1F5F9] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
-              />
-              <button
-                type="button"
-                onClick={() => setShowPassword((p) => !p)}
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-                className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
-              >
-                {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </button>
-            </div>
-          </div>
-
-          {error && (
-            <div
-              role="alert"
-              className="rounded-xl border border-[#FCA5A5] dark:border-[#7F1D1D] bg-[#FEF2F2] dark:bg-[#7F1D1D]/25 px-4 py-2.5 text-sm text-[#991B1B] dark:text-[#FCA5A5]"
+        {/* Dynamic Password field once email status resolves */}
+        <AnimatePresence initial={false}>
+          {showPasswordField && (
+            <motion.div
+              key="field-password"
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18 }}
             >
-              {error}
-            </div>
+              <label className="block text-xs font-semibold text-[#334155] dark:text-[#CBD5E1] mb-1.5">
+                {checkResult.status === 'admin' && checkResult.needsPasswordSetup
+                  ? isUr ? 'نیا ایڈمن پاس ورڈ (کم از کم 8 حروف)' : 'Create admin password (min 8 chars)'
+                  : checkResult.status === 'new'
+                    ? isUr ? 'پاس ورڈ بنائیں (کم از کم 6 حروف)' : 'Create password (min 6 chars)'
+                    : isUr ? 'پاس ورڈ' : 'Password'}
+              </label>
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  dir="ltr"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  minLength={checkResult.status === 'admin' && checkResult.needsPasswordSetup ? 8 : 6}
+                  autoComplete={checkResult.status === 'new' || checkResult.needsPasswordSetup ? 'new-password' : 'current-password'}
+                  placeholder="••••••••"
+                  className="min-h-[46px] w-full rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] pl-4 pr-11 text-sm text-[#0F172A] dark:text-[#F1F5F9] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((p) => !p)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </motion.div>
           )}
+        </AnimatePresence>
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#1D4ED8] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] active:scale-[0.98] disabled:opacity-60"
+        {error && (
+          <div
+            role="alert"
+            className="rounded-xl border border-[#FCA5A5] dark:border-[#7F1D1D] bg-[#FEF2F2] dark:bg-[#7F1D1D]/25 px-4 py-2.5 text-xs sm:text-sm text-[#991B1B] dark:text-[#FCA5A5]"
           >
-            {loading ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : mode === 'admin-setup' ? (
-              <Shield className="h-4 w-4" />
-            ) : (
-              <UserPlus className="h-4 w-4" />
-            )}
-            <span>
-              {mode === 'admin-setup'
-                ? isUr ? 'ایڈمن اکاؤنٹ محفوظ کریں' : 'Create Admin Account'
-                : mode === 'register'
-                  ? isUr ? 'اکاؤنٹ بنائیں' : 'Create account'
-                  : isUr ? 'لاگ ان کریں' : 'Sign in'}
-            </span>
-          </button>
-        </form>
-
-        {/* Instant non-admin demo guest session */}
-        {authStatus?.settings.allowGuestDemo !== false && mode === 'login' && (
-          <div className="mt-6 pt-5 border-t border-[#EEF0F4] dark:border-[#1E293B] text-center">
-            <button
-              type="button"
-              onClick={handleDemoGuest}
-              disabled={loading}
-              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] px-4 py-2.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] transition-colors hover:bg-[#EEF2F6] dark:hover:bg-[#1E293B] disabled:opacity-60"
-            >
-              <UserCheck className="h-4 w-4" />
-              <span>{isUr ? 'ڈیمو گیسٹ کے طور پر جاری رکھیں' : 'Continue as Demo Guest'}</span>
-            </button>
-            <p className="mt-2.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
-              {isUr
-                ? 'گیسٹ سیشن صرف عام صارف کی رسائی دیتا ہے۔ ایڈمن پینل کے لیے ایڈمن اکاؤنٹ درکار ہے۔'
-                : 'Guest access signs in as a standard member (non-admin) for testing.'}
-            </p>
+            {error}
           </div>
         )}
-      </div>
+
+        <button
+          type="submit"
+          disabled={loading || !showPasswordField}
+          className="inline-flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-[#1D4ED8] px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] active:scale-[0.98] disabled:opacity-50"
+        >
+          {loading ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : checkResult.status === 'admin' ? (
+            <Shield className="h-4 w-4" />
+          ) : checkResult.status === 'verified' ? (
+            <BadgeCheck className="h-4 w-4" />
+          ) : (
+            <UserPlus className="h-4 w-4" />
+          )}
+          <span>{submitLabel}</span>
+        </button>
+      </form>
+
+      {/* Instant non-admin demo guest session */}
+      {authStatus?.settings.allowGuestDemo !== false && (
+        <div className="mt-5 pt-4 border-t border-[#EEF0F4] dark:border-[#1E293B]">
+          <button
+            type="button"
+            onClick={handleDemoGuest}
+            disabled={loading}
+            className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521] px-4 py-2.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] transition-colors hover:bg-[#EEF2F6] dark:hover:bg-[#1E293B] disabled:opacity-60"
+          >
+            <UserCheck className="h-4 w-4" />
+            <span>{isUr ? 'ڈیمو گیسٹ کے طور پر جاری رکھیں' : 'Continue as Demo Guest'}</span>
+          </button>
+        </div>
+      )}
     </div>
+  );
+}
+
+interface AuthViewProps extends Omit<AuthFormProps, 'onClose'> {}
+
+export function AuthView(props: AuthViewProps) {
+  return (
+    <div className="rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-6 sm:p-8">
+      <AuthModalContent {...props} />
+    </div>
+  );
+}
+
+interface AuthPopupModalProps extends AuthFormProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export function AuthPopupModal({ open, onClose, ...rest }: AuthPopupModalProps) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="auth-popup-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.18 }}
+          onClick={onClose}
+          className="fixed inset-0 z-[95] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+        >
+          <motion.div
+            key="auth-popup-dialog"
+            role="dialog"
+            aria-modal="true"
+            initial={{ opacity: 0, scale: 0.95, y: 12 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96, y: 8 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-6 shadow-2xl"
+          >
+            <AuthModalContent {...rest} onClose={onClose} />
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

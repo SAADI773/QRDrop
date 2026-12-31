@@ -188,10 +188,16 @@ function addAudit(
   saveStateToDisk();
 }
 
+const DEFAULT_OWNER_EMAIL = 'saadiwrites709@gmail.com';
+
+function getConfiguredAdminEmail(): string {
+  return (process.env.ADMIN_EMAIL || DEFAULT_OWNER_EMAIL).trim().toLowerCase();
+}
+
 function getEnvAdminConfig(): { email: string; passcode: string } | null {
   const passcode = (process.env.ADMIN_PASSCODE || '').trim();
   if (!passcode) return null;
-  const email = (process.env.ADMIN_EMAIL || 'admin@local').trim().toLowerCase();
+  const email = getConfiguredAdminEmail();
   return { email, passcode };
 }
 
@@ -537,18 +543,52 @@ app.get('/api/auth/status', (_req, res) => {
   });
 });
 
+// Detect email classification live for the unified Sign In popup
+app.get('/api/auth/check-email', (req: Request, res: Response) => {
+  const rawEmail = typeof req.query.email === 'string' ? req.query.email : '';
+  const email = sanitizeText(rawEmail, '', 120).toLowerCase();
+  if (!EMAIL_REGEX.test(email)) {
+    res.json({ status: 'invalid', needsPasswordSetup: false });
+    return;
+  }
+
+  const configuredAdminEmail = getConfiguredAdminEmail();
+  const envAdmin = getEnvAdminConfig();
+  const existing = findUserByEmail(email);
+
+  if (email === configuredAdminEmail || existing?.role === 'admin') {
+    const hasEnvPass = Boolean(envAdmin && envAdmin.email === email);
+    const hasStoredHash = Boolean(existing && existing.passwordHash);
+    res.json({
+      status: 'admin',
+      needsPasswordSetup: !hasEnvPass && !hasStoredHash,
+      name: existing?.name,
+    });
+    return;
+  }
+
+  if (existing && existing.role !== 'guest') {
+    res.json({
+      status: 'verified',
+      needsPasswordSetup: false,
+      name: existing.name,
+    });
+    return;
+  }
+
+  res.json({
+    status: 'new',
+    needsPasswordSetup: false,
+  });
+});
+
 app.get('/api/auth/me', requireAuth, (_req, res) => {
   const user = res.locals.authUser as StoredUser;
   res.json({ user: toPublicUser(user) });
 });
 
-// One-time atomic first-run admin setup (locks immediately once claimed or when ADMIN_PASSCODE is set)
+// One-time atomic password claim for the recognized admin email (locks once set or when ADMIN_PASSCODE is configured)
 app.post('/api/auth/admin-setup', (req: Request, res: Response) => {
-  if (isAdminConfigured()) {
-    res.status(409).json({ error: 'ADMIN_ALREADY_CONFIGURED' });
-    return;
-  }
-
   const name = sanitizeText(req.body?.name, 'Administrator', 60);
   const email = sanitizeText(req.body?.email, '', 120).toLowerCase();
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -557,26 +597,48 @@ app.post('/api/auth/admin-setup', (req: Request, res: Response) => {
     res.status(400).json({ error: 'INVALID_EMAIL' });
     return;
   }
+
+  if (email !== getConfiguredAdminEmail()) {
+    res.status(403).json({ error: 'NOT_ADMIN_EMAIL' });
+    return;
+  }
+
+  if (getEnvAdminConfig() || findUserByEmail(email)?.passwordHash) {
+    res.status(409).json({ error: 'ADMIN_ALREADY_CONFIGURED' });
+    return;
+  }
+
   if (password.length < 8 || password.length > 128) {
     res.status(400).json({ error: 'WEAK_PASSWORD' });
     return;
   }
 
   const now = Date.now();
-  const admin: StoredUser = {
-    id: crypto.randomUUID(),
-    name,
-    email,
-    role: 'admin',
-    status: 'active',
-    passwordHash: hashPassword(password),
-    createdAt: now,
-    lastLoginAt: now,
-    transfersCount: 0,
-  };
-  users.set(admin.id, admin);
+  const existing = findUserByEmail(email);
+  let admin: StoredUser;
+  if (existing) {
+    existing.role = 'admin';
+    existing.status = 'active';
+    existing.name = name || existing.name;
+    existing.passwordHash = hashPassword(password);
+    existing.lastLoginAt = now;
+    admin = existing;
+  } else {
+    admin = {
+      id: crypto.randomUUID(),
+      name,
+      email,
+      role: 'admin',
+      status: 'active',
+      passwordHash: hashPassword(password),
+      createdAt: now,
+      lastLoginAt: now,
+      transfersCount: 0,
+    };
+    users.set(admin.id, admin);
+  }
   const token = createSession(admin.id);
-  addAudit('admin', 'First-run admin account claimed', admin.email);
+  addAudit('admin', 'Admin password initialized via Sign In popup', admin.email);
   res.status(201).json({ user: toPublicUser(admin), token });
 });
 
@@ -599,8 +661,7 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     return;
   }
 
-  const envAdmin = getEnvAdminConfig();
-  if (findUserByEmail(email) || (envAdmin && envAdmin.email === email)) {
+  if (findUserByEmail(email) || email === getConfiguredAdminEmail()) {
     res.status(409).json({ error: 'EMAIL_EXISTS' });
     return;
   }

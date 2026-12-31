@@ -25,7 +25,7 @@ import { LandingPage } from './components/LandingPage.tsx';
 import { SendView } from './components/SendView.tsx';
 import { ScanView } from './components/ScanView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
-import { AuthView } from './components/AuthView.tsx';
+import { AuthPopupModal, AuthView } from './components/AuthView.tsx';
 import { AdminPanel } from './components/AdminPanel.tsx';
 import type {
   ActiveTab,
@@ -97,6 +97,7 @@ export default function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthPublicStatus | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
 
   const [pendingReceiveCode, setPendingReceiveCode] = useState<string | null>(() =>
     readReceiveParamFromUrl(),
@@ -231,6 +232,10 @@ export default function App() {
   }, []);
 
   const handleNavigate = useCallback((tab: ActiveTab) => {
+    if (tab === 'auth') {
+      setAuthModalOpen(true);
+      return;
+    }
     setActiveTab(tab);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
@@ -238,6 +243,7 @@ export default function App() {
   const handleAuthSuccess = useCallback((user: AuthUser, token: string) => {
     setAuthUser(user);
     setAuthToken(token);
+    setAuthModalOpen(false);
     if (user.role === 'admin') {
       setActiveTab('admin');
     } else {
@@ -248,7 +254,7 @@ export default function App() {
   const handleLogout = useCallback(() => {
     setAuthUser(null);
     setAuthToken(null);
-    setActiveTab((prev) => (prev === 'admin' ? 'auth' : prev));
+    setActiveTab((prev) => (prev === 'admin' ? 'home' : prev));
   }, []);
 
   const handleReplayBoot = useCallback(() => {
@@ -603,6 +609,22 @@ export default function App() {
             })}
           </div>
         </nav>
+
+        <AuthPopupModal
+          open={authModalOpen}
+          onClose={() => setAuthModalOpen(false)}
+          lang={lang}
+          user={authUser}
+          authStatus={authStatus}
+          authToken={authToken}
+          onAuthSuccess={handleAuthSuccess}
+          onLogout={handleLogout}
+          onOpenAdmin={() => {
+            setAuthModalOpen(false);
+            handleNavigate('admin');
+          }}
+          onRefreshStatus={fetchAuthStatus}
+        />
 
         <InstallAppBanner lang={lang} />
         <OfflineIndicator t={t} />
