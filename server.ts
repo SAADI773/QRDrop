@@ -6,6 +6,7 @@ import fs from 'fs';
 import os from 'os';
 import crypto from 'crypto';
 import multer from 'multer';
+import { ZipArchive } from 'archiver';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
   AdminOverview,
@@ -21,6 +22,7 @@ import type {
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const HARD_MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024; // 100 MB ceiling
+const MAX_BUNDLE_FILES = 20;
 const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 const CODE_LENGTH = 6;
 const CODE_REGEX = /^[A-Z0-9]{6}$/;
@@ -69,6 +71,8 @@ interface StoredTransfer {
   createdAt: number;
   expiresAt: number;
   oneTime: boolean;
+  bundleCount?: number;
+  bundleFiles?: string[];
   pinHash?: string; // scrypt salt:hash for optional 4-6 digit PIN
   pinFailedAttempts: number;
   pinLockedUntil?: number;
@@ -352,6 +356,8 @@ function toPublicTransfer(record: StoredTransfer): TransferInfo {
     expiresAt: record.expiresAt,
     oneTime: record.oneTime,
     protected: Boolean(record.pinHash),
+    bundleCount: record.bundleCount,
+    bundleFiles: record.bundleFiles,
     senderDevice: record.senderDevice,
     status: record.status,
     downloadCount: record.downloadCount,
@@ -513,9 +519,75 @@ const upload = multer({
   storage,
   limits: {
     fileSize: HARD_MAX_FILE_SIZE_BYTES,
-    files: 1,
+    files: MAX_BUNDLE_FILES,
   },
 });
+
+function decodeOriginalFilename(raw: string | undefined): string {
+  let name = raw || 'file';
+  try {
+    const latin1Buf = Buffer.from(name, 'latin1');
+    const utf8Decoded = latin1Buf.toString('utf8');
+    if (!utf8Decoded.includes('\uFFFD')) {
+      name = utf8Decoded;
+    }
+  } catch {
+    // Keep original
+  }
+  return sanitizeDisplayFileName(name);
+}
+
+function makeUniqueEntryName(rawName: string, usedNames: Set<string>): string {
+  const safeBase = sanitizeDisplayFileName(rawName).replace(/\.\./g, '_');
+  if (!usedNames.has(safeBase.toLowerCase())) {
+    usedNames.add(safeBase.toLowerCase());
+    return safeBase;
+  }
+  const dotIdx = safeBase.lastIndexOf('.');
+  const stem = dotIdx > 0 ? safeBase.slice(0, dotIdx) : safeBase;
+  const ext = dotIdx > 0 ? safeBase.slice(dotIdx) : '';
+  let counter = 2;
+  while (counter < 1000) {
+    const candidate = `${stem} (${counter})${ext}`.slice(0, 180);
+    if (!usedNames.has(candidate.toLowerCase())) {
+      usedNames.add(candidate.toLowerCase());
+      return candidate;
+    }
+    counter += 1;
+  }
+  const fallback = `${stem}-${crypto.randomBytes(3).toString('hex')}${ext}`.slice(0, 180);
+  usedNames.add(fallback.toLowerCase());
+  return fallback;
+}
+
+function createZipBundle(
+  entries: { filePath: string; entryName: string }[],
+  destPath: string,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const output = fs.createWriteStream(destPath);
+    const archive = new ZipArchive({ zlib: { level: 6 } });
+
+    output.on('close', () => {
+      resolve(archive.pointer());
+    });
+    output.on('error', (err) => {
+      archive.destroy();
+      reject(err);
+    });
+    archive.on('error', (err) => {
+      output.destroy();
+      reject(err);
+    });
+
+    archive.pipe(output);
+    for (const item of entries) {
+      // Flat entry names only (no directories / no zip-slip)
+      archive.file(item.filePath, { name: path.basename(item.entryName) });
+    }
+    archive.finalize().catch(reject);
+  });
+}
 
 const app = express();
 app.disable('x-powered-by');
@@ -1094,10 +1166,19 @@ app.post('/api/transfers', (req: Request, res: Response) => {
     return;
   }
 
-  upload.single('file')(req, res, (err: unknown) => {
+  const uploadFields = upload.fields([
+    { name: 'file', maxCount: 1 },
+    { name: 'files', maxCount: MAX_BUNDLE_FILES },
+  ]);
+
+  uploadFields(req, res, async (err: unknown) => {
     if (err instanceof multer.MulterError) {
       if (err.code === 'LIMIT_FILE_SIZE') {
         res.status(413).json({ error: 'FILE_TOO_LARGE', maxMb: settings.maxFileSizeMb });
+        return;
+      }
+      if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
+        res.status(400).json({ error: 'TOO_MANY_FILES', maxFiles: MAX_BUNDLE_FILES });
         return;
       }
       res.status(400).json({ error: 'UPLOAD_ERROR' });
@@ -1108,28 +1189,35 @@ app.post('/api/transfers', (req: Request, res: Response) => {
       return;
     }
 
-    const file = req.file;
-    if (!file) {
+    const fileMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
+    const uploadedFiles: Express.Multer.File[] = [
+      ...(Array.isArray(fileMap.file) ? fileMap.file : []),
+      ...(Array.isArray(fileMap.files) ? fileMap.files : []),
+    ];
+
+    const cleanupAll = (filesToRemove: Express.Multer.File[]) => {
+      for (const f of filesToRemove) {
+        safeUnlink(f.filename);
+      }
+    };
+
+    if (uploadedFiles.length === 0) {
       res.status(400).json({ error: 'NO_FILE' });
       return;
     }
 
-    const maxBytes = settings.maxFileSizeMb * 1024 * 1024;
-    if (file.size > maxBytes) {
-      safeUnlink(file.filename);
-      res.status(413).json({ error: 'FILE_TOO_LARGE', maxMb: settings.maxFileSizeMb });
+    if (uploadedFiles.length > MAX_BUNDLE_FILES) {
+      cleanupAll(uploadedFiles);
+      res.status(400).json({ error: 'TOO_MANY_FILES', maxFiles: MAX_BUNDLE_FILES });
       return;
     }
 
-    let originalName = file.originalname || 'file';
-    try {
-      const latin1Buf = Buffer.from(originalName, 'latin1');
-      const utf8Decoded = latin1Buf.toString('utf8');
-      if (!utf8Decoded.includes('\uFFFD')) {
-        originalName = utf8Decoded;
-      }
-    } catch {
-      // Keep originalName
+    const maxBytes = settings.maxFileSizeMb * 1024 * 1024;
+    const totalInputBytes = uploadedFiles.reduce((acc, f) => acc + f.size, 0);
+    if (totalInputBytes > maxBytes) {
+      cleanupAll(uploadedFiles);
+      res.status(413).json({ error: 'FILE_TOO_LARGE', maxMb: settings.maxFileSizeMb });
+      return;
     }
 
     const ttlRaw = Number(req.body?.ttlMinutes);
@@ -1140,7 +1228,7 @@ app.post('/api/transfers', (req: Request, res: Response) => {
     let pinHash: string | undefined;
     if (rawPin.length > 0) {
       if (!PIN_REGEX.test(rawPin)) {
-        safeUnlink(file.filename);
+        cleanupAll(uploadedFiles);
         res.status(400).json({ error: 'INVALID_PIN' });
         return;
       }
@@ -1148,23 +1236,76 @@ app.post('/api/transfers', (req: Request, res: Response) => {
     }
 
     const senderDevice = sanitizeText(req.body?.senderDevice, 'Unknown device', 48);
-    const mimeType =
-      typeof file.mimetype === 'string' && file.mimetype.length > 0 && file.mimetype.length <= 120
-        ? file.mimetype.toLowerCase()
-        : 'application/octet-stream';
-
     const now = Date.now();
     const code = generateCode();
     const deleteToken = crypto.randomBytes(24).toString('base64url');
+
+    let finalFileName: string;
+    let finalMimeType: string;
+    let finalSize: number;
+    let finalStoredFileName: string;
+    let bundleCount: number | undefined;
+    let bundleFiles: string[] | undefined;
+
+    if (uploadedFiles.length === 1) {
+      const single = uploadedFiles[0];
+      finalFileName = decodeOriginalFilename(single.originalname);
+      finalMimeType =
+        typeof single.mimetype === 'string' && single.mimetype.length > 0 && single.mimetype.length <= 120
+          ? single.mimetype.toLowerCase()
+          : 'application/octet-stream';
+      finalSize = single.size;
+      finalStoredFileName = single.filename;
+    } else {
+      const zipStoredName = `${crypto.randomUUID()}.zip`;
+      const zipPath = resolveStoredFile(zipStoredName);
+      if (!zipPath) {
+        cleanupAll(uploadedFiles);
+        res.status(500).json({ error: 'UPLOAD_FAILED' });
+        return;
+      }
+
+      const usedNames = new Set<string>();
+      const entries: { filePath: string; entryName: string }[] = [];
+      for (const f of uploadedFiles) {
+        const srcPath = resolveStoredFile(f.filename);
+        if (!srcPath) continue;
+        const entryName = makeUniqueEntryName(decodeOriginalFilename(f.originalname), usedNames);
+        entries.push({ filePath: srcPath, entryName });
+      }
+
+      try {
+        finalSize = await createZipBundle(entries, zipPath);
+      } catch {
+        safeUnlink(zipStoredName);
+        cleanupAll(uploadedFiles);
+        res.status(500).json({ error: 'BUNDLE_FAILED' });
+        return;
+      } finally {
+        cleanupAll(uploadedFiles);
+      }
+
+      const rawBundleName = sanitizeText(req.body?.bundleName, `QRDrop-Bundle-${code}`, 80)
+        .replace(/\.zip$/i, '')
+        .trim();
+      finalFileName = sanitizeDisplayFileName(`${rawBundleName || `QRDrop-Bundle-${code}`}.zip`);
+      finalMimeType = 'application/zip';
+      finalStoredFileName = zipStoredName;
+      bundleCount = entries.length;
+      bundleFiles = entries.map((e) => e.entryName);
+    }
+
     const record: StoredTransfer = {
       code,
-      fileName: sanitizeDisplayFileName(originalName),
-      mimeType,
-      size: file.size,
-      storedFileName: file.filename,
+      fileName: finalFileName,
+      mimeType: finalMimeType,
+      size: finalSize,
+      storedFileName: finalStoredFileName,
       createdAt: now,
       expiresAt: now + ttlMinutes * 60 * 1000,
       oneTime,
+      bundleCount,
+      bundleFiles,
       pinHash,
       pinFailedAttempts: 0,
       unlockTokens: new Map<string, number>(),
@@ -1187,7 +1328,7 @@ app.post('/api/transfers', (req: Request, res: Response) => {
     transfers.set(code, record);
     addAudit(
       'transfer',
-      'File uploaded',
+      bundleCount ? `ZIP bundle uploaded (${bundleCount} files)` : 'File uploaded',
       auth?.user.email || senderDevice,
       `${code} (${record.fileName})`,
     );

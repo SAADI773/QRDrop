@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   Flashlight,
+  FolderArchive,
   ImagePlus,
   Loader2,
   Lock,
@@ -533,6 +534,14 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
           <span>{ext}</span>
           <span aria-hidden="true">·</span>
           <span>{formatBytes(incoming.size)}</span>
+          {incoming.bundleCount && incoming.bundleCount > 1 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>
+                {incoming.bundleCount} {t.bundleFilesLabel}
+              </span>
+            </>
+          )}
           <span aria-hidden="true">·</span>
           <span>
             {t.fromDevice}: {incoming.senderDevice}
@@ -560,6 +569,27 @@ export function ScanView({ t, initialCode, onConsumeInitialCode, onRecordHistory
             </>
           )}
         </div>
+
+        {incoming.bundleFiles && incoming.bundleFiles.length > 1 && (
+          <div className="mt-4 rounded-2xl border border-[#E4E7EC] dark:border-[#232D3F] bg-[#F8FAFC] dark:bg-[#0F1521] p-4">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] pb-2 border-b border-[#E2E8F0] dark:border-[#1E293B]">
+              <FolderArchive className="h-3.5 w-3.5 text-[#1D4ED8] dark:text-[#60A5FA]" />
+              <span>
+                {t.bundleContentsTitle} ({incoming.bundleFiles.length})
+              </span>
+            </div>
+            <ul className="mt-2 max-h-40 overflow-y-auto divide-y divide-[#EEF0F4] dark:divide-[#1E293B]">
+              {incoming.bundleFiles.map((entry, idx) => (
+                <li
+                  key={`${entry}-${idx}`}
+                  className="py-1.5 text-xs text-[#334155] dark:text-[#CBD5E1] truncate"
+                >
+                  {entry}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         {incoming.oneTime && !isDead && !downloadDone && (
           <div className="mt-4 flex items-start gap-2.5 rounded-xl bg-[#FEF3C7]/70 dark:bg-[#78350F]/25 px-3.5 py-2.5 text-xs text-[#92400E] dark:text-[#FCD34D]">

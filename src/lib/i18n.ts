@@ -65,6 +65,16 @@ export interface Copy {
   pinInvalid: string;
   pinBadge: string;
   pinShareNote: string;
+  bundleTitle: string;
+  bundleNameLabel: string;
+  bundleNamePlaceholder: string;
+  bundleAddMore: string;
+  bundleClearAll: string;
+  bundleUploadBtn: string;
+  bundleZipping: string;
+  bundleMaxFilesError: string;
+  bundleFilesLabel: string;
+  bundleContentsTitle: string;
   expiryLabel: string;
   minutes: string;
   uploadingLabel: string;
@@ -235,6 +245,16 @@ export const COPY: Record<Language, Copy> = {
     pinInvalid: 'براہ کرم صرف 4 سے 6 ہندسوں (0-9) کا پن درج کریں۔',
     pinBadge: 'پن محفوظ',
     pinShareNote: 'یہ پن کوڈ کیو آر لنک میں شامل نہیں — اسے وصول کنندہ کو الگ سے بتائیں۔',
+    bundleTitle: 'منتخب فائلیں (ZIP بنڈل)',
+    bundleNameLabel: 'ZIP آرکائیو کا نام (اختیاری)',
+    bundleNamePlaceholder: 'QRDrop-Bundle',
+    bundleAddMore: 'مزید فائلیں شامل کریں',
+    bundleClearAll: 'سب صاف کریں',
+    bundleUploadBtn: 'ZIP بنائیں اور کیو آر جنریٹ کریں',
+    bundleZipping: 'فائلیں اپلوڈ اور ZIP ہو رہی ہیں…',
+    bundleMaxFilesError: 'ایک بنڈل میں زیادہ سے زیادہ 20 فائلیں شامل کی جا سکتی ہیں۔',
+    bundleFilesLabel: 'فائلیں',
+    bundleContentsTitle: 'اس ZIP آرکائیو میں شامل فائلیں',
     expiryLabel: 'معیاد',
     minutes: 'منٹ',
     uploadingLabel: 'فائل اپلوڈ ہو رہی ہے…',
@@ -403,6 +423,16 @@ export const COPY: Record<Language, Copy> = {
     pinInvalid: 'Please enter a valid 4 to 6 digit numeric PIN.',
     pinBadge: 'PIN locked',
     pinShareNote: 'This PIN is never stored in the QR code — share it separately with the receiver.',
+    bundleTitle: 'Files to bundle (ZIP)',
+    bundleNameLabel: 'ZIP archive name (optional)',
+    bundleNamePlaceholder: 'QRDrop-Bundle',
+    bundleAddMore: 'Add more files',
+    bundleClearAll: 'Clear all',
+    bundleUploadBtn: 'Create ZIP & Generate QR',
+    bundleZipping: 'Uploading & bundling ZIP…',
+    bundleMaxFilesError: 'You can bundle up to 20 files at once.',
+    bundleFilesLabel: 'files',
+    bundleContentsTitle: 'Included in this ZIP archive',
     expiryLabel: 'Expires in',
     minutes: 'min',
     uploadingLabel: 'Uploading file…',

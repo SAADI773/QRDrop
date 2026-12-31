@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   FileText,
+  FolderArchive,
   Image as ImageIcon,
   Loader2,
   Lock,
@@ -19,6 +20,7 @@ import {
   Trash2,
   Unlock,
   Upload,
+  X,
 } from 'lucide-react';
 import type { Copy } from '../lib/i18n.ts';
 import {
@@ -77,7 +79,12 @@ export function SendView({
   const maxSizeMb = systemSettings?.maxFileSizeMb ?? 50;
   const maxBytes = maxSizeMb * 1024 * 1024;
 
+  const MAX_BUNDLE_FILES = 20;
+
   const [isDragging, setIsDragging] = useState(false);
+  const [queuedFiles, setQueuedFiles] = useState<File[]>([]);
+  const [bundleName, setBundleName] = useState('');
+  const [isBundlingUpload, setIsBundlingUpload] = useState(false);
   const [oneTime, setOneTime] = useState(false);
   const [pinEnabled, setPinEnabled] = useState(false);
   const [pin, setPin] = useState('');
@@ -117,17 +124,25 @@ export function SendView({
     ? `${window.location.origin}/?receive=${activeTransfer.code}`
     : '';
 
-  const uploadFile = (file: File) => {
+  const uploadFiles = (filesToSend: File[]) => {
     setError(null);
-    if (file.size > maxBytes) {
+    if (filesToSend.length === 0) return;
+
+    if (filesToSend.length > MAX_BUNDLE_FILES) {
+      setError(t.bundleMaxFilesError);
+      return;
+    }
+
+    const combinedBytes = filesToSend.reduce((acc, f) => acc + f.size, 0);
+    if (combinedBytes > maxBytes) {
       setError(
         lang === 'ur'
-          ? `فائل ${maxSizeMb} MB سے بڑی ہے۔ براہ کرم چھوٹی فائل منتخب کریں۔`
-          : `File exceeds the ${maxSizeMb} MB limit set by admin.`,
+          ? `فائلوں کا کل سائز ${maxSizeMb} MB سے زیادہ ہے۔`
+          : `Combined file size exceeds the ${maxSizeMb} MB limit set by admin.`,
       );
       return;
     }
-    if (file.size === 0) {
+    if (combinedBytes === 0) {
       setError(t.uploadFailed);
       return;
     }
@@ -137,8 +152,18 @@ export function SendView({
       return;
     }
 
+    const isMulti = filesToSend.length > 1;
     const formData = new FormData();
-    formData.append('file', file);
+    if (isMulti) {
+      for (const f of filesToSend) {
+        formData.append('files', f);
+      }
+      if (bundleName.trim()) {
+        formData.append('bundleName', bundleName.trim());
+      }
+    } else {
+      formData.append('file', filesToSend[0]);
+    }
     formData.append('oneTime', String(oneTime));
     formData.append('ttlMinutes', String(ttlMinutes));
     formData.append('senderDevice', getDeviceLabel());
@@ -147,10 +172,15 @@ export function SendView({
     }
 
     setUploading(true);
+    setIsBundlingUpload(isMulti);
     setUploadProgress(0);
     setUploadedBytes(0);
-    setTotalBytes(file.size);
-    setUploadingName(file.name);
+    setTotalBytes(combinedBytes);
+    setUploadingName(
+      isMulti
+        ? `${bundleName.trim() || 'QRDrop-Bundle'}.zip (${filesToSend.length} ${t.bundleFilesLabel})`
+        : filesToSend[0].name,
+    );
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/transfers');
@@ -168,11 +198,14 @@ export function SendView({
 
     xhr.onload = () => {
       setUploading(false);
+      setIsBundlingUpload(false);
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const data = JSON.parse(xhr.responseText) as UploadResponse;
           setPin('');
           setPinEnabled(false);
+          setQueuedFiles([]);
+          setBundleName('');
           onTransferCreated(data.transfer, data.deleteToken);
           onRecordHistory({
             id: `sent-${data.transfer.code}`,
@@ -192,15 +225,17 @@ export function SendView({
       } else if (xhr.status === 400) {
         try {
           const errBody = JSON.parse(xhr.responseText) as { error?: string };
-          setError(errBody.error === 'INVALID_PIN' ? t.pinInvalid : t.uploadFailed);
+          if (errBody.error === 'INVALID_PIN') setError(t.pinInvalid);
+          else if (errBody.error === 'TOO_MANY_FILES') setError(t.bundleMaxFilesError);
+          else setError(t.uploadFailed);
         } catch {
           setError(t.uploadFailed);
         }
       } else if (xhr.status === 413) {
         setError(
           lang === 'ur'
-            ? `فائل ${maxSizeMb} MB سے بڑی ہے۔`
-            : `File exceeds the ${maxSizeMb} MB limit.`,
+            ? `فائلوں کا سائز ${maxSizeMb} MB سے زیادہ ہے۔`
+            : `Combined size exceeds the ${maxSizeMb} MB limit.`,
         );
       } else if (xhr.status === 401) {
         setError(
@@ -222,23 +257,56 @@ export function SendView({
 
     xhr.onerror = () => {
       setUploading(false);
+      setIsBundlingUpload(false);
       setError(t.uploadFailed);
     };
 
     xhr.send(formData);
   };
 
+  const handleIncomingFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const picked = Array.from(fileList);
+
+    // Instant 1-tap upload when selecting a single file with an empty queue
+    if (queuedFiles.length === 0 && picked.length === 1) {
+      uploadFiles(picked);
+      return;
+    }
+
+    setError(null);
+    setQueuedFiles((prev) => {
+      const seen = new Set(prev.map((f) => `${f.name}:${f.size}:${f.lastModified}`));
+      const next = [...prev];
+      for (const f of picked) {
+        const key = `${f.name}:${f.size}:${f.lastModified}`;
+        if (!seen.has(key)) {
+          next.push(f);
+          seen.add(key);
+        }
+      }
+      if (next.length > MAX_BUNDLE_FILES) {
+        setError(t.bundleMaxFilesError);
+        return next.slice(0, MAX_BUNDLE_FILES);
+      }
+      return next;
+    });
+  };
+
+  const handleRemoveQueued = (index: number) => {
+    setQueuedFiles((prev) => prev.filter((_, idx) => idx !== index));
+    if (error) setError(null);
+  };
+
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) uploadFile(file);
+    handleIncomingFiles(e.target.files);
     e.target.value = '';
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) uploadFile(file);
+    handleIncomingFiles(e.dataTransfer.files);
   };
 
   const handleCopy = async (kind: 'code' | 'link', value: string) => {
@@ -351,6 +419,14 @@ export function SendView({
                   <span>{ext}</span>
                   <span aria-hidden="true">·</span>
                   <span>{formatBytes(activeTransfer.size)}</span>
+                  {activeTransfer.bundleCount && activeTransfer.bundleCount > 1 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {activeTransfer.bundleCount} {t.bundleFilesLabel}
+                      </span>
+                    </>
+                  )}
                   <span aria-hidden="true">·</span>
                   <span>
                     {activeTransfer.downloadCount} {t.downloads}
@@ -524,6 +600,28 @@ export function SendView({
           </div>
         </div>
 
+        {/* Bundled files preview on active transfer */}
+        {activeTransfer.bundleFiles && activeTransfer.bundleFiles.length > 1 && (
+          <div className="rounded-2xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] pb-2.5 border-b border-[#EEF0F4] dark:border-[#1E293B]">
+              <FolderArchive className="h-4 w-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
+              <span>
+                {t.bundleContentsTitle} ({activeTransfer.bundleFiles.length})
+              </span>
+            </div>
+            <ul className="mt-2.5 max-h-48 overflow-y-auto divide-y divide-[#F1F5F9] dark:divide-[#1E293B]">
+              {activeTransfer.bundleFiles.map((entry, idx) => (
+                <li
+                  key={`${entry}-${idx}`}
+                  className="py-1.5 text-xs text-[#334155] dark:text-[#CBD5E1] truncate"
+                >
+                  {entry}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {/* Real-time transfer event timeline */}
         <div className="rounded-2xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F] p-5">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#EEF0F4] dark:border-[#1E293B]">
@@ -591,6 +689,7 @@ export function SendView({
         <input
           ref={fileInputRef}
           type="file"
+          multiple
           className="hidden"
           onChange={handleFileChange}
         />
@@ -598,6 +697,7 @@ export function SendView({
           ref={pdfInputRef}
           type="file"
           accept="application/pdf,.pdf"
+          multiple
           className="hidden"
           onChange={handleFileChange}
         />
@@ -610,7 +710,7 @@ export function SendView({
           }}
           onDragLeave={() => setIsDragging(false)}
           onDrop={handleDrop}
-          className={`mt-5 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-5 py-10 sm:py-12 text-center transition-colors ${
+          className={`mt-5 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-5 py-8 sm:py-10 text-center transition-colors ${
             isDragging
               ? 'border-[#1D4ED8] bg-[#EFF6FF] dark:bg-[#1E3A8A]/20'
               : 'border-[#CBD5E1] dark:border-[#334155] bg-[#F8FAFC] dark:bg-[#0F1521]'
@@ -626,7 +726,7 @@ export function SendView({
                   {uploadingName}
                 </div>
                 <div className="mt-1 text-xs text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
-                  {t.uploadingLabel} {uploadProgress}% · {formatBytes(uploadedBytes)} / {formatBytes(totalBytes)}
+                  {isBundlingUpload ? t.bundleZipping : t.uploadingLabel} {uploadProgress}% · {formatBytes(uploadedBytes)} / {formatBytes(totalBytes)}
                 </div>
               </div>
               <div className="h-2 w-full overflow-hidden rounded-full bg-[#E2E8F0] dark:bg-[#1E293B]">
@@ -634,6 +734,106 @@ export function SendView({
                   className="h-full rounded-full bg-[#1D4ED8] transition-all duration-150"
                   style={{ width: `${uploadProgress}%` }}
                 />
+              </div>
+            </div>
+          ) : queuedFiles.length > 0 ? (
+            <div className="w-full text-start space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0] dark:border-[#1E293B]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FolderArchive className="h-5 w-5 shrink-0 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                  <h2 className="text-sm font-semibold text-[#0F172A] dark:text-[#F1F5F9] truncate">
+                    {t.bundleTitle} · {queuedFiles.length}/{MAX_BUNDLE_FILES}
+                  </h2>
+                </div>
+                <span className="text-xs font-medium text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
+                  {formatBytes(queuedFiles.reduce((acc, f) => acc + f.size, 0))} / {maxSizeMb} MB
+                </span>
+              </div>
+
+              <ul className="max-h-56 overflow-y-auto divide-y divide-[#EEF0F4] dark:divide-[#1E293B] rounded-xl bg-white dark:bg-[#131926] border border-[#E4E7EC] dark:border-[#232D3F]">
+                {queuedFiles.map((f, idx) => (
+                  <li
+                    key={`${f.name}-${f.size}-${f.lastModified}-${idx}`}
+                    className="flex items-center gap-3 px-3 py-2"
+                  >
+                    <FileTypeIcon mimeType={f.type} fileName={f.name} size="sm" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] truncate">
+                        {f.name}
+                      </div>
+                      <div className="text-[11px] text-[#5B6678] dark:text-[#94A3B8] tabular-nums">
+                        {formatBytes(f.size)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveQueued(idx)}
+                      aria-label={`Remove ${f.name}`}
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#64748B] hover:bg-[#FEF2F2] hover:text-[#B91C1C] dark:hover:bg-[#7F1D1D]/25 dark:hover:text-[#FCA5A5]"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+
+              {queuedFiles.length > 1 && (
+                <div>
+                  <label
+                    htmlFor="bundle-name-input"
+                    className="block text-xs font-semibold text-[#334155] dark:text-[#CBD5E1] mb-1.5"
+                  >
+                    {t.bundleNameLabel}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="bundle-name-input"
+                      type="text"
+                      value={bundleName}
+                      onChange={(e) => setBundleName(e.target.value.slice(0, 60))}
+                      placeholder={t.bundleNamePlaceholder}
+                      className="min-h-[42px] flex-1 min-w-0 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131926] px-3.5 text-sm text-[#0F172A] dark:text-[#F1F5F9] focus:border-[#1D4ED8] focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20"
+                    />
+                    <span dir="ltr" className="text-xs font-mono font-semibold text-[#64748B] dark:text-[#94A3B8] shrink-0">
+                      .zip
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => uploadFiles(queuedFiles)}
+                  className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#1D4ED8] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#1E40AF] active:scale-[0.98]"
+                >
+                  <FolderArchive className="h-4 w-4 shrink-0" />
+                  <span>
+                    {queuedFiles.length > 1
+                      ? t.bundleUploadBtn
+                      : lang === 'ur' ? 'فائل اپلوڈ کریں' : 'Upload file'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={queuedFiles.length >= MAX_BUNDLE_FILES}
+                  className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131926] px-4 py-2.5 text-xs font-semibold text-[#0F172A] dark:text-[#F1F5F9] hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B] disabled:opacity-45"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>{t.bundleAddMore}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQueuedFiles([]);
+                    setBundleName('');
+                    if (error) setError(null);
+                  }}
+                  className="inline-flex min-h-[48px] items-center justify-center rounded-xl border border-[#E4E7EC] dark:border-[#232D3F] px-3.5 py-2.5 text-xs font-medium text-[#5B6678] dark:text-[#94A3B8] hover:bg-[#FEF2F2] hover:text-[#B91C1C] dark:hover:bg-[#7F1D1D]/25 dark:hover:text-[#FCA5A5]"
+                >
+                  {t.bundleClearAll}
+                </button>
               </div>
             </div>
           ) : (
@@ -666,6 +866,11 @@ export function SendView({
                   <span>{t.choosePdfQuick}</span>
                 </button>
               </div>
+              <p className="mt-3 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                {lang === 'ur'
+                  ? 'ایک سے زیادہ تصاویر یا پی ڈی ایف چنیں — خود بخود ایک ZIP بن جائے گا'
+                  : 'Select multiple photos or PDFs to automatically bundle them as one ZIP'}
+              </p>
             </>
           )}
         </div>

@@ -6,6 +6,7 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 
 - **Instant QR File Transfer** — Upload files from one phone and share via a scannable QR code or 6-character transfer code.
 - **Password-Protected Transfers (4–6 digit PIN)** — Optionally lock any PDF or file with a numeric PIN so receivers must unlock it after scanning before previewing or downloading.
+- **Multi-file & ZIP Bundling** — Select or drop up to 20 photos, PDFs, or files together to automatically bundle them into one downloadable ZIP archive under a single QR code.
 - **Built-in Scanner** — Scan live using the phone camera (`jsQR`), decode a QR image from the gallery, or enter the code manually.
 - **Custom QR Code Designer** — Reshape generated QR codes with 5 module styles (`Classic`, `Rounded`, `Dots`, `Diamond`, `Pillars`), 3 corner eye styles (`Square`, `Soft`, `Circle`), 6 color themes, optional center badges (`QR`, `PDF`), and 1024×1024 PNG export.
 - **Real-Time Transfer Updates** — Live WebSocket updates (`ws`) keep sender and receiver synced on delivery status.
@@ -22,7 +23,7 @@ Instant phone-to-phone file sharing via QR code. Upload a PDF or any file, scan 
 
 - **Frontend:** React 19, TypeScript, Vite 8, Tailwind CSS v4, Framer Motion, Lucide React
 - **QR & Scanning:** `qrcode`, `jsqr`
-- **Backend:** Express 4, Multer (file uploads), WebSockets (`ws`)
+- **Backend:** Express 4, Multer (file uploads), Archiver (ZIP bundling), WebSockets (`ws`)
 - **PWA:** `vite-plugin-pwa`
 
 ## Project Structure
@@ -85,10 +86,9 @@ Copy `.env.example` to configure optional runtime settings:
 
 ## Planned Roadmap
 
-1. **Multi-file & ZIP bundling** — Share multiple files together under one QR code.
-2. **One-time self-destruct & custom expiry** — Configure download limits and expiry windows.
-3. **End-to-end encryption (E2EE)** — Encrypt files in the browser before upload.
-4. **Direct P2P WebRTC mode** — Transfer large files directly on the same network.
+1. **One-time self-destruct & custom expiry** — Configure download limits and expiry windows.
+2. **End-to-end encryption (E2EE)** — Encrypt files in the browser before upload.
+3. **Direct P2P WebRTC mode** — Transfer large files directly on the same network.
 
 ## License
 

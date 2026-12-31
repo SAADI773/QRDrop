@@ -20,6 +20,8 @@ export interface TransferInfo {
   expiresAt: number;
   oneTime: boolean;
   protected: boolean;
+  bundleCount?: number;
+  bundleFiles?: string[];
   senderDevice: string;
   status: TransferStatus;
   downloadCount: number;
